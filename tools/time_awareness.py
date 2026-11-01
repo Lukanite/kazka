@@ -37,6 +37,7 @@ class GetDateTimeTool(Tool):
 
         return {
             "current_datetime": current_time.isoformat(),
+            "day_of_week": current_time.strftime("%A"),
             "timezone": str(current_time.tzinfo),
             "unix_timestamp": int(current_time.timestamp())
         }
