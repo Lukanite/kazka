@@ -85,11 +85,18 @@ class AnthropicLLMInterface(LLMInterface):
 
         for msg in conversation_history:
             role = msg.role
-            content = msg.content if msg.content is not None else ""
+            content = msg.api_content()
+            if content is None:
+                content = ""
             tool_calls = msg.tool_calls
 
-            # Skip system messages - handled separately in Anthropic format
+            # Mid-conversation system messages (platform notifications such as
+            # a self-wake firing) have no Anthropic equivalent — the system
+            # prompt is a top-level field. Deliver them as tagged user text so
+            # the model still sees them.
             if role == "system":
+                if isinstance(content, str) and content:
+                    messages.append({"role": "user", "content": f"[SYSTEM] {content}"})
                 continue
 
             # Handle assistant messages with tool calls
@@ -610,7 +617,7 @@ class AnthropicConversationManager(ConversationManager):
         """
         super().__init__(llm_interface)
 
-    def add_message(self, role: str, content: str, images: Optional[list] = None):
+    def add_message(self, role: str, content: str, images: Optional[list] = None, source: Optional[str] = None):
         """
         Add a message in Anthropic content block format.
 
@@ -619,6 +626,7 @@ class AnthropicConversationManager(ConversationManager):
             content: Message content text
             images: Optional list of image dicts for vision queries.
                     Each dict: {"type": "base64", "data": "...", "media_type": "image/jpeg"}
+            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
         """
         if images:
             content_blocks = []
@@ -633,11 +641,11 @@ class AnthropicConversationManager(ConversationManager):
                         "data": img["data"]
                     }
                 })
-            self.conversation_history.append(HistoryMessage(role=role, content=content_blocks))
+            self.conversation_history.append(HistoryMessage(role=role, content=content_blocks, source=source))
         else:
-            self.conversation_history.append(HistoryMessage(role=role, content=content))
+            self.conversation_history.append(HistoryMessage(role=role, content=content, source=source))
 
-    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None):
+    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None, source: Optional[str] = None):
         """
         Query method with automatic tool call chaining.
 
@@ -650,6 +658,7 @@ class AnthropicConversationManager(ConversationManager):
             tool_manager: Optional ToolManager instance for tool execution
             streaming: If True, streams content chunks. If False, yields complete responses.
             images: Optional list of image dicts for vision queries
+            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
 
         Yields:
             ResponseEvent subclasses
@@ -661,7 +670,7 @@ class AnthropicConversationManager(ConversationManager):
 
             # Add user message once at the start
             if user_message or images:
-                self.add_message("user", user_message, images=images)
+                self.add_message("user", user_message, images=images, source=source)
 
             current_message = None  # Anthropic uses history only (no separate current message)
 

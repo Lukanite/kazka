@@ -44,7 +44,7 @@ class WebServicePlugin(ServicePlugin):
         if source == "WEB":
             return
         if source == "WAKE_TIMER":
-            self._server.record_wake(metadata.get("delay_description", ""))
+            self._server.record_wake(metadata.get("delay_description", ""), metadata.get("reason", ""))
             return
         self._server.record_user_input(text, images)
 

@@ -425,7 +425,8 @@ class AssistantEngine:
         from core.llm_interface import ContentChunk, ThinkingChunk, ToolExecuting, ToolResult
 
         # Query LLM with tools (yields ResponseEvent objects)
-        for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=False, images=images):
+        for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=False, images=images,
+                                                                source=metadata.get('source')):
             # Broadcast thinking events unconditionally, plugins decide
             if isinstance(event, ThinkingChunk) and event.content:
                 thinking_metadata = {**metadata, 'is_thinking': True}
@@ -453,7 +454,8 @@ class AssistantEngine:
         from core.llm_interface import ContentChunk, ThinkingChunk, Complete, ToolExecuting, ToolResult
 
         # Query LLM with streaming (yields ResponseEvent objects)
-        for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=True, images=images):
+        for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=True, images=images,
+                                                                source=metadata.get('source')):
             # Process ThinkingChunk events - broadcast unconditionally, plugins decide
             if isinstance(event, ThinkingChunk):
                 thinking_metadata = {**metadata, 'is_thinking': True}
@@ -892,17 +894,22 @@ class AssistantEngine:
         except Exception as e:
             print(f"   ⚠️  Cache warmup error: {e}")
 
-    def _wake_internal(self, timer_id: str, delay_description: str):
+    def _wake_internal(self, timer_id: str, delay_description: str, reason: str = ""):
         """
         Handle a self-wake timer firing (called by engine thread via WakeRequest).
 
         Args:
             timer_id: Scheduler's internal timer ID
             delay_description: The human-readable delay that was set
+            reason: The assistant's note to itself about why it scheduled the wake
         """
         from core.llm_interface import ContentChunk
 
         tool_message = f"schedule_self_wake: The wake delay set for '{delay_description}' has now completed (ID: {timer_id})."
+        if reason:
+            # The conversation may have been reset (sleep cycle) since scheduling,
+            # so the reason is the only reliable record of why this wake exists.
+            tool_message += f" Your reason for scheduling it: {reason}"
         print(f"\n⏰ WAKE-UP TRIGGERED (ID: {timer_id}):")
         print(f"   🔧 Tool message: \"{tool_message}\"")
 
@@ -911,7 +918,8 @@ class AssistantEngine:
         # (no tool_call_id required, unlike "tool" role).
         self.conversation_manager.add_message("system", tool_message)
 
-        wake_metadata = {'source': 'WAKE_TIMER', 'wake_id': timer_id, 'delay_description': delay_description}
+        wake_metadata = {'source': 'WAKE_TIMER', 'wake_id': timer_id, 'delay_description': delay_description,
+                         'reason': reason}
 
         # Notify service plugins so they can react the same as for user-initiated
         # turns (pause idle tracking, mirror to UI, etc.). Source disambiguates.

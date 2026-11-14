@@ -101,7 +101,29 @@ class HistoryMessage:
     content: Any  # str, or list of content blocks (text/image/tool_use/tool_result)
     tool_calls: Optional[List[Dict]] = None  # OpenAI-style tool calls on assistant messages
     tool_call_id: Optional[str] = None       # Set on role="tool" messages
+    source: Optional[str] = None             # Input source (VAD/PTT/TEXT/WEB) on user messages
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+
+    def api_content(self) -> Any:
+        """
+        Content as the model should see it: prefixed with a "[SOURCE]" tag
+        when the message has an input source, so the model knows how the
+        user reached it (see the system prompt). The stored content stays
+        untagged, so logs and UIs see the raw text.
+        """
+        if not self.source:
+            return self.content
+        tag = f"[{self.source}]"
+        if isinstance(self.content, str):
+            return f"{tag} {self.content}" if self.content else tag
+        if isinstance(self.content, list):
+            blocks = list(self.content)
+            if blocks and isinstance(blocks[0], dict) and blocks[0].get("type") == "text":
+                blocks[0] = {**blocks[0], "text": f"{tag} {blocks[0].get('text', '')}"}
+            else:
+                blocks.insert(0, {"type": "text", "text": tag})
+            return blocks
+        return self.content
 
     def to_api_dict(self) -> Dict[str, Any]:
         """Serialize to the dict shape the API expects (no metadata)."""
@@ -109,7 +131,7 @@ class HistoryMessage:
         # Omit content when empty on tool-call assistant messages (the original
         # dict shape had no "content" key in that case, and some APIs are picky).
         if self.content or self.tool_calls is None:
-            d["content"] = self.content
+            d["content"] = self.api_content()
         if self.tool_calls is not None:
             d["tool_calls"] = self.tool_calls
         if self.tool_call_id is not None:
@@ -651,7 +673,7 @@ class ConversationManager:
         self.llm_interface = llm_interface
         self.conversation_history: List[HistoryMessage] = []
 
-    def add_message(self, role: str, content: str, images: Optional[list] = None):
+    def add_message(self, role: str, content: str, images: Optional[list] = None, source: Optional[str] = None):
         """
         Add a message to the conversation history.
 
@@ -660,6 +682,7 @@ class ConversationManager:
             content: Message content
             images: Optional list of image dicts for vision queries.
                     Each dict: {"type": "base64", "data": "...", "media_type": "image/jpeg"}
+            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
         """
         if images:
             content_blocks = []
@@ -672,11 +695,11 @@ class ConversationManager:
                         "url": f"data:{img.get('media_type', 'image/jpeg')};base64,{img['data']}"
                     }
                 })
-            self.conversation_history.append(HistoryMessage(role=role, content=content_blocks))
+            self.conversation_history.append(HistoryMessage(role=role, content=content_blocks, source=source))
         else:
-            self.conversation_history.append(HistoryMessage(role=role, content=content))
+            self.conversation_history.append(HistoryMessage(role=role, content=content, source=source))
 
-    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None):
+    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None, source: Optional[str] = None):
         """
         Unified query method with automatic tool call chaining.
 
@@ -695,6 +718,7 @@ class ConversationManager:
             tool_manager: Optional ToolManager instance for tool execution
             streaming: If True, streams content chunks. If False, yields complete responses.
             images: Optional list of image dicts for vision queries
+            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
 
         Yields:
             ResponseEvent subclasses
@@ -706,12 +730,11 @@ class ConversationManager:
 
             # Add user message once at the start
             if user_message or images:
-                self.add_message("user", user_message, images=images)
+                self.add_message("user", user_message, images=images, source=source)
 
-            # When images are attached, the message is already in history as
-            # content blocks — don't pass current_message or _build_query_payload
-            # would re-add it as plain text without the images.
-            current_message = None if images else user_message
+            # Query from history only — the user message is already in it, and
+            # HistoryMessage serialization is what applies images and source tags.
+            current_message = None
 
             # Keep looping until we get a final text response (no more tool calls)
             while True:
@@ -720,7 +743,7 @@ class ConversationManager:
                 # Query LLM and stream events
                 for event in self.llm_interface.query(
                     current_message,
-                    self.conversation_history[:-1] if current_message else self.conversation_history,
+                    self.conversation_history,
                     tools,
                     streaming=streaming
                 ):
@@ -774,8 +797,6 @@ class ConversationManager:
                         # Signal continuation
                         yield Continuation()
 
-                        # Clear current_message - use history for continuation
-                        current_message = None
                         break  # Exit inner loop, continue outer while loop
 
         except Exception as e:

@@ -28,13 +28,19 @@ class ScheduleSelfWakeTool(Tool):
 
     @property
     def description(self) -> str:
-        return "Schedule yourself to wake up and re-engage in conversation at a future time."
+        return ("Schedule yourself to wake up and re-engage in conversation at a future time. "
+                "The conversation may be reset before the wake fires, so state your reason fully.")
 
     @property
     def parameters(self) -> Dict[str, Any]:
         return {
             "type": "object",
             "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "A note to your future self: why you're waking and what you intend to do. Shown to you when the wake fires.",
+                    "examples": ["Remind the user to take the bread out of the oven", "Ask how the job interview went"]
+                },
                 "time_string": {
                     "type": "string",
                     "description": "Natural language time description (e.g., '3am', 'in 20 minutes', 'tomorrow noon'). Preferred over delay_seconds.",
@@ -46,10 +52,12 @@ class ScheduleSelfWakeTool(Tool):
                     "examples": [60, 300, 3600, 7200]
                 }
             },
+            "required": ["reason"],
             "additionalProperties": False
         }
 
-    def execute(self, time_string: Optional[str] = None, delay_seconds: Optional[float] = None) -> Dict[str, Any]:
+    def execute(self, time_string: Optional[str] = None, delay_seconds: Optional[float] = None,
+                reason: str = "") -> Dict[str, Any]:
         """Schedule a self-wake event."""
         if not self.scheduler:
             return {"success": False, "error": "Scheduler not available."}
@@ -96,13 +104,15 @@ class ScheduleSelfWakeTool(Tool):
             timer = self.scheduler.schedule_timer(
                 delay_description=time_string if time_string else readable_delay,
                 delay_seconds=final_delay,
+                reason=reason,
             )
 
             return {
                 "success": True,
                 "wake_id": timer.id,
                 "delay_seconds": final_delay,
-                "scheduled_for": f"{readable_delay} from now"
+                "scheduled_for": f"{readable_delay} from now",
+                "reason": reason
             }
 
         except Exception as e:
@@ -207,6 +217,7 @@ class ListSelfWakesTool(Tool):
                 wake_list.append({
                     "wake_id": timer.id,
                     "delay_description": timer.delay_description,
+                    "reason": timer.reason,
                     "trigger_time": timer.trigger_time,
                     "is_active": timer.is_active,
                     "status": "active" if timer.is_active else "expired"

@@ -21,6 +21,7 @@ class ScheduledTimer:
     delay_description: str  # Human-readable description of the delay
     trigger_time: str  # ISO 8601 timestamp
     created_at: str  # ISO 8601 timestamp
+    reason: str = ""  # The assistant's note to itself about why it set this timer
     is_active: bool = True
     timer_thread: Optional[threading.Timer] = None
 
@@ -36,8 +37,8 @@ class SchedulerPluginApi:
         self._plugin = plugin
 
     def schedule_timer(self, delay_description: str, delay_seconds: float,
-                       callback: Optional[Callable] = None) -> ScheduledTimer:
-        return self._plugin.schedule_timer(delay_description, delay_seconds, callback)
+                       callback: Optional[Callable] = None, reason: str = "") -> ScheduledTimer:
+        return self._plugin.schedule_timer(delay_description, delay_seconds, callback, reason)
 
     def cancel_timer(self, timer_id: str) -> bool:
         return self._plugin.cancel_timer(timer_id)
@@ -81,7 +82,7 @@ class SchedulerPlugin(ServicePlugin):
         print("   ⏰ Scheduler shutdown: all timers cancelled")
 
     def schedule_timer(self, delay_description: str, delay_seconds: float,
-                       callback: Optional[Callable] = None) -> ScheduledTimer:
+                       callback: Optional[Callable] = None, reason: str = "") -> ScheduledTimer:
         """
         Schedule a new timer.
 
@@ -89,6 +90,7 @@ class SchedulerPlugin(ServicePlugin):
             delay_description: Human-readable description (e.g., "30 minutes")
             delay_seconds: Delay in seconds
             callback: Optional callback when timer fires (timer_id, delay_description)
+            reason: Why the timer was set; delivered back to the LLM when it fires
 
         Returns:
             ScheduledTimer object
@@ -110,6 +112,7 @@ class SchedulerPlugin(ServicePlugin):
                 delay_description=delay_description,
                 trigger_time=trigger_time.isoformat(),
                 created_at=now.isoformat(),
+                reason=reason,
                 is_active=True
             )
 
@@ -162,12 +165,14 @@ class SchedulerPlugin(ServicePlugin):
                 return
             timer.is_active = False
             delay_description = timer.delay_description
+            reason = timer.reason
 
         # Route through the engine's request queue
         from core.requests import WakeRequest
         self.engine.request_queue.put(WakeRequest(
             timer_id=timer_id,
-            delay_description=delay_description
+            delay_description=delay_description,
+            reason=reason
         ))
 
         # Execute optional direct callback (for custom use)

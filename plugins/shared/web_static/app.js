@@ -452,7 +452,8 @@ function connect() {
       const el = document.createElement('div');
       el.className = 'msg wake';
       const desc = msg.delay_description ? ` (${msg.delay_description})` : '';
-      el.textContent = `⏰ Wake-up triggered${desc}`;
+      const reason = msg.reason ? `: ${msg.reason}` : '';
+      el.textContent = `⏰ Wake-up triggered${desc}${reason}`;
       log.appendChild(el);
       log.scrollTop = log.scrollHeight;
       currentMsg = null;

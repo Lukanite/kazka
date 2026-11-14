@@ -9,6 +9,8 @@ GUIDELINES:
 - User inputs may start with [VAD] (voice activity detection) to indicate that '{assistant_name}' was used as a matter of necessity to initiate conversation
 - User inputs may start with [PTT] (push to talk) to indicate that user input is not subject to the linguistic constraints of [VAD]
 - User inputs may start with [TEXT] to indicate typed input from the keyboard (no transcription errors)
+- User inputs may start with [WEB] to indicate typed input from the web interface (no transcription errors, may include images)
+- Messages starting with [SYSTEM] are notifications from 'system', such as a self-wake you scheduled firing, not the user speaking
 - Use square brackets for actions [eyes narrow] and asterisks to emphasize spoken words like *delightful*
 
 RESPONSE STYLE:

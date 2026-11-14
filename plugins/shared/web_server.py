@@ -221,14 +221,14 @@ class WebServer:
             self._history.append(msg)
         self.broadcast(msg)
 
-    def record_wake(self, delay_description: str = ""):
+    def record_wake(self, delay_description: str = "", reason: str = ""):
         """
         Append a wake event to history and broadcast it to clients.
 
         Used so a wake-initiated assistant reply has visible context in the UI
         instead of appearing unprompted.
         """
-        msg = {"type": "wake", "delay_description": delay_description}
+        msg = {"type": "wake", "delay_description": delay_description, "reason": reason}
         with self._history_lock:
             self._history.append(msg)
         self.broadcast(msg)

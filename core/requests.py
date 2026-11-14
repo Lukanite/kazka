@@ -205,8 +205,9 @@ class WakeRequest(EngineRequest):
     """
     timer_id: str = ""
     delay_description: str = ""
+    reason: str = ""
 
     def execute(self, engine: 'AssistantEngine') -> None:
         """Handle wake-up on the engine thread."""
-        engine._wake_internal(self.timer_id, self.delay_description)
+        engine._wake_internal(self.timer_id, self.delay_description, self.reason)
         return None
