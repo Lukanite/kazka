@@ -93,27 +93,40 @@ class HistoryMessage:
     """
     A single entry in the LLM conversation history.
 
-    Wraps the API-shaped message dict so we can attach our own metadata
-    (timestamps, etc.) without leaking it to the wire. Use to_api_dict()
-    whenever serializing for an API request.
+    History is stored in one backend-neutral shape; each LLMInterface
+    serializes it to its own wire format in _serialize_history():
+    - roles: "user", "assistant", "tool" (one per tool result), and "system"
+      for mid-conversation platform notifications such as a self-wake firing
+    - content: str, or a list of {"type": "text", "text": ...} and
+      {"type": "image", "media_type": ..., "data": <base64>} blocks
+    - tool calls: OpenAI-style dicts on assistant messages
     """
     role: str
-    content: Any  # str, or list of content blocks (text/image/tool_use/tool_result)
+    content: Any  # str, or list of neutral text/image blocks (see above)
     tool_calls: Optional[List[Dict]] = None  # OpenAI-style tool calls on assistant messages
     tool_call_id: Optional[str] = None       # Set on role="tool" messages
     source: Optional[str] = None             # Input source (VAD/PTT/TEXT/WEB) on user messages
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
 
+    def api_role(self) -> str:
+        """
+        Role as the model should see it. System notifications go out as
+        user text: Anthropic has no mid-conversation system role, and some
+        OpenAI-compatible chat templates reject one.
+        """
+        return "user" if self.role == "system" else self.role
+
     def api_content(self) -> Any:
         """
         Content as the model should see it: prefixed with a "[SOURCE]" tag
-        when the message has an input source, so the model knows how the
-        user reached it (see the system prompt). The stored content stays
+        when the message has an input source, or "[SYSTEM]" for system
+        notifications (see the system prompt). The stored content stays
         untagged, so logs and UIs see the raw text.
         """
-        if not self.source:
+        tag_name = "SYSTEM" if self.role == "system" else self.source
+        if not tag_name:
             return self.content
-        tag = f"[{self.source}]"
+        tag = f"[{tag_name}]"
         if isinstance(self.content, str):
             return f"{tag} {self.content}" if self.content else tag
         if isinstance(self.content, list):
@@ -125,25 +138,12 @@ class HistoryMessage:
             return blocks
         return self.content
 
-    def to_api_dict(self) -> Dict[str, Any]:
-        """Serialize to the dict shape the API expects (no metadata)."""
-        d: Dict[str, Any] = {"role": self.role}
-        # Omit content when empty on tool-call assistant messages (the original
-        # dict shape had no "content" key in that case, and some APIs are picky).
-        if self.content or self.tool_calls is None:
-            d["content"] = self.api_content()
-        if self.tool_calls is not None:
-            d["tool_calls"] = self.tool_calls
-        if self.tool_call_id is not None:
-            d["tool_call_id"] = self.tool_call_id
-        return d
-
     def extract_text(self) -> str:
         """
         Pull plain text out of this message's content.
 
         Handles both string content and content-block lists (extracting only
-        ``text`` blocks; image, tool_use, and tool_result blocks are skipped).
+        ``text`` blocks; image blocks are skipped).
         """
         content = self.content
         if isinstance(content, str):
@@ -157,20 +157,6 @@ class HistoryMessage:
                         parts.append(text)
             return " ".join(parts)
         return ""
-
-    def is_tool_result(self) -> bool:
-        """
-        True if this message carries Anthropic-style ``tool_result`` blocks.
-
-        Such messages have role="user" but represent tool execution results,
-        not real user turns — useful for distinguishing turn boundaries.
-        """
-        if not isinstance(self.content, list):
-            return False
-        return any(
-            isinstance(b, dict) and b.get("type") == "tool_result"
-            for b in self.content
-        )
 
 
 class LLMInterface:
@@ -213,9 +199,9 @@ class LLMInterface:
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
 
-        # Add conversation history if provided (serialize each entry to API shape)
+        # Add conversation history if provided (serialize to OpenAI shape)
         if conversation_history:
-            messages.extend(m.to_api_dict() for m in conversation_history)
+            messages.extend(self._serialize_history(conversation_history))
 
         # Add current user message if provided (None or "" means no new user turn)
         if user_message:
@@ -245,6 +231,39 @@ class LLMInterface:
             payload.update(config.network.extra_body)
 
         return payload
+
+    def _serialize_history(self, conversation_history: List[HistoryMessage]) -> List[Dict[str, Any]]:
+        """
+        Convert neutral conversation history to OpenAI Chat Completions messages.
+
+        Args:
+            conversation_history: List of HistoryMessage entries
+
+        Returns:
+            OpenAI-style message list (without the system prompt)
+        """
+        messages = []
+        for msg in conversation_history:
+            d: Dict[str, Any] = {"role": msg.api_role()}
+            # Omit content when empty on tool-call assistant messages (some
+            # APIs are picky about an empty "content" alongside tool_calls).
+            if msg.content or msg.tool_calls is None:
+                content = msg.api_content()
+                if isinstance(content, list):
+                    content = [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{b.get('media_type', 'image/jpeg')};base64,{b['data']}"},
+                        } if b.get("type") == "image" else b
+                        for b in content
+                    ]
+                d["content"] = content
+            if msg.tool_calls is not None:
+                d["tool_calls"] = msg.tool_calls
+            if msg.tool_call_id is not None:
+                d["tool_call_id"] = msg.tool_call_id
+            messages.append(d)
+        return messages
 
     def _make_request(self, payload: Dict[str, Any]) -> requests.Response:
         """
@@ -659,8 +678,9 @@ class ConversationManager:
     """
     Manager for maintaining conversation history and context.
 
-    This class handles conversation state, message history, and context management
-    for more natural interactions with the LLM.
+    This class handles conversation state, message history, and the tool-call
+    loop. It is backend-agnostic: history is stored in the neutral
+    HistoryMessage shape and the LLMInterface serializes it per API.
     """
 
     def __init__(self, llm_interface: LLMInterface):
@@ -690,10 +710,9 @@ class ConversationManager:
                 content_blocks.append({"type": "text", "text": content})
             for img in images:
                 content_blocks.append({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:{img.get('media_type', 'image/jpeg')};base64,{img['data']}"
-                    }
+                    "type": "image",
+                    "media_type": img.get("media_type", "image/jpeg"),
+                    "data": img["data"],
                 })
             self.conversation_history.append(HistoryMessage(role=role, content=content_blocks, source=source))
         else:
@@ -732,17 +751,14 @@ class ConversationManager:
             if user_message or images:
                 self.add_message("user", user_message, images=images, source=source)
 
-            # Query from history only — the user message is already in it, and
-            # HistoryMessage serialization is what applies images and source tags.
-            current_message = None
-
             # Keep looping until we get a final text response (no more tool calls)
             while True:
                 accumulated_content = ""
 
-                # Query LLM and stream events
+                # Query from history only — the user message is already in it,
+                # and history serialization applies images and source tags.
                 for event in self.llm_interface.query(
-                    current_message,
+                    None,
                     self.conversation_history,
                     tools,
                     streaming=streaming
@@ -790,8 +806,6 @@ class ConversationManager:
                             event.tool_calls,
                             event.pre_tool_content,
                             tool_manager,
-                            tools,
-                            should_speak_pre_tool
                         )
 
                         # Signal continuation
@@ -814,7 +828,7 @@ class ConversationManager:
             return  # Exit generator to prevent infinite retry loop
 
     def _handle_tool_calls(self, tool_calls: List[Dict], pre_tool_content: Optional[str],
-                          tool_manager: ToolManager, tools: List[Dict], should_speak_pre_tool: bool):
+                          tool_manager: ToolManager):
         """
         Execute a batch of tool calls and yield events.
 
@@ -824,18 +838,17 @@ class ConversationManager:
             tool_calls: List of tool calls to execute
             pre_tool_content: Optional text content before tool calls
             tool_manager: ToolManager instance
-            tools: Tool definitions for OpenAI format
-            should_speak_pre_tool: Whether pre-tool dialogue should be included in history
 
         Yields:
             ToolExecuting and ToolResult events
         """
-        # Add assistant message with tool calls. Include pre-tool dialogue
-        # in history only if allowed; otherwise leave content empty.
-        assistant_content = pre_tool_content if (pre_tool_content and should_speak_pre_tool) else ""
+        # Always record pre-tool text so history matches what the model
+        # actually generated (Anthropic continuations can hang or fail
+        # otherwise). The pre_tool_speak setting only controls whether that
+        # text is spoken, not whether the model remembers saying it.
         self.conversation_history.append(HistoryMessage(
             role="assistant",
-            content=assistant_content,
+            content=pre_tool_content or "",
             tool_calls=tool_calls,
         ))
 
@@ -879,9 +892,8 @@ class ConversationManager:
         """
         Remove the last conversation turn from history.
 
-        Scans backward to find the last real user message (string content,
-        not an Anthropic tool_result list) and removes everything from that
-        point onward.
+        Scans backward to find the last user message and removes everything
+        from that point onward.
 
         Returns:
             True if a turn was removed, False if history was empty.
@@ -891,7 +903,7 @@ class ConversationManager:
 
         for i in range(len(self.conversation_history) - 1, -1, -1):
             msg = self.conversation_history[i]
-            if msg.role == "user" and not msg.is_tool_result():
+            if msg.role == "user":
                 del self.conversation_history[i:]
                 return True
 

@@ -148,11 +148,11 @@ class MemoryManager:
         Derive a list of user/assistant exchange pairs from raw LLM history.
 
         Walks the message list, grouping consecutive entries into turns
-        delimited by real user messages (string content, or content list
-        without tool_result blocks). Each emitted entry has:
+        delimited by user messages and system wake notifications. Each
+        emitted entry has:
             - user_input: text of the user message starting the turn
             - assistant_response: concatenated text from any assistant messages
-              in the turn (tool_use blocks and tool_result blocks are skipped)
+              in the turn (tool calls and tool results are skipped)
             - timestamp: timestamp of the user message starting the turn
 
         Args:
@@ -171,9 +171,8 @@ class MemoryManager:
                 log.append(current)
 
         for msg in history:
-            # Real user turn boundary: user role with non-tool-result content,
-            # or system-injected wake messages.
-            is_user_turn = msg.role == "user" and not msg.is_tool_result()
+            # Turn boundary: a user message, or a system-injected wake message.
+            is_user_turn = msg.role == "user"
             is_system_wake = msg.role == "system"
 
             if is_user_turn or is_system_wake:
@@ -192,9 +191,8 @@ class MemoryManager:
                 if text:
                     assistant_parts.append(text)
 
-            # Tool messages and tool_result user messages are skipped — they
-            # belong to the in-flight turn but aren't part of the user-facing
-            # exchange.
+            # Tool messages are skipped — they belong to the in-flight turn
+            # but aren't part of the user-facing exchange.
 
         flush()
         return log

@@ -13,9 +13,11 @@ Key differences from OpenAI format:
 - Streaming uses Server-Sent Events (SSE) with named event types
 - Tool results are nested content blocks in user messages, not separate tool messages
 
+Conversation state and the tool-call loop live in the shared ConversationManager;
+this class only translates history, requests and responses.
+
 Classes:
     AnthropicLLMInterface: Extends LLMInterface with Anthropic-specific request/response handling
-    AnthropicConversationManager: Extends ConversationManager with Anthropic-specific message formatting
 """
 
 import requests
@@ -24,12 +26,10 @@ from typing import Dict, List, Optional, Any, Generator
 
 # Import base classes from llm_interface (use absolute import to avoid circular import issues)
 from core.llm_interface import (
-    LLMInterface, ConversationManager, HistoryMessage,
-    ResponseEvent, ContentChunk, ToolCallsRequested, ToolExecuting,
-    ToolResult, ThinkingChunk, Complete, Continuation
+    LLMInterface, HistoryMessage,
+    ResponseEvent, ContentChunk, ToolCallsRequested, ThinkingChunk, Complete
 )
 from core.config import config
-from core.tool_manager import ToolManager
 
 
 class AnthropicLLMInterface(LLMInterface):
@@ -61,19 +61,15 @@ class AnthropicLLMInterface(LLMInterface):
             headers["x-api-key"] = self.api_key
         return headers
 
-    def _convert_openai_to_anthropic_messages(self, conversation_history: List[HistoryMessage]) -> List[Dict]:
+    def _serialize_history(self, conversation_history: List[HistoryMessage]) -> List[Dict]:
         """
-        Convert OpenAI-style conversation history to Anthropic Messages format.
+        Convert neutral conversation history to Anthropic Messages format.
 
-        OpenAI uses:
-        - role="system" as a message (Anthropic uses system as top-level field)
-        - role="tool" for tool results
-        - tool_calls as a field on assistant messages
-
-        Anthropic uses:
-        - system as a separate top-level field (not a message)
-        - role="user" with tool_result content blocks for tool results
-        - tool_use content blocks for tool calls
+        - Tool calls on assistant messages become tool_use content blocks
+        - Consecutive role="tool" results become tool_result blocks in a
+          single user message (Anthropic has no tool role)
+        - Neutral image blocks become base64 image source blocks
+        - System notifications arrive as tagged user text via api_role()
 
         Args:
             conversation_history: List of HistoryMessage entries to convert
@@ -84,28 +80,30 @@ class AnthropicLLMInterface(LLMInterface):
         messages = []
 
         for msg in conversation_history:
-            role = msg.role
             content = msg.api_content()
             if content is None:
                 content = ""
-            tool_calls = msg.tool_calls
 
-            # Mid-conversation system messages (platform notifications such as
-            # a self-wake firing) have no Anthropic equivalent — the system
-            # prompt is a top-level field. Deliver them as tagged user text so
-            # the model still sees them.
-            if role == "system":
-                if isinstance(content, str) and content:
-                    messages.append({"role": "user", "content": f"[SYSTEM] {content}"})
-                continue
+            if msg.role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id or "",
+                    "content": content,
+                }
+                # Results from one tool batch follow each other directly and
+                # must share a single user message.
+                prev = messages[-1] if messages else None
+                if (prev and prev["role"] == "user" and isinstance(prev["content"], list)
+                        and prev["content"] and prev["content"][0].get("type") == "tool_result"):
+                    prev["content"].append(block)
+                else:
+                    messages.append({"role": "user", "content": [block]})
 
-            # Handle assistant messages with tool calls
-            elif role == "assistant" and tool_calls:
-                # Convert tool calls to Anthropic content blocks
+            elif msg.role == "assistant" and msg.tool_calls:
                 content_blocks = []
                 if content:
                     content_blocks.append({"type": "text", "text": content})
-                for tc in tool_calls:
+                for tc in msg.tool_calls:
                     # Parse arguments if they're a string
                     args = tc["function"]["arguments"]
                     if isinstance(args, str):
@@ -121,26 +119,20 @@ class AnthropicLLMInterface(LLMInterface):
                     })
                 messages.append({"role": "assistant", "content": content_blocks})
 
-            # Handle tool result messages (OpenAI: role="tool", Anthropic: role="user" with tool_result block)
-            elif role == "tool":
-                # Convert standalone tool messages to user messages with text content
-                # This happens during wake-ups when add_message("tool", ...) is called directly
-                # In Anthropic format, we can't have standalone tool results, so we convert them to user text messages
-                if isinstance(content, str):
-                    messages.append({"role": "user", "content": content})
-                continue
-
-            # Handle user messages with tool_result blocks (already in Anthropic format)
-            elif role == "user" and isinstance(content, list):
-                messages.append({"role": "user", "content": content})
-
-            # Handle regular messages
             else:
-                if isinstance(content, str):
-                    messages.append({"role": role, "content": content})
-                else:
-                    # Content is already in Anthropic block format
-                    messages.append({"role": role, "content": content})
+                if isinstance(content, list):
+                    content = [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": b.get("media_type", "image/jpeg"),
+                                "data": b["data"],
+                            },
+                        } if b.get("type") == "image" else b
+                        for b in content
+                    ]
+                messages.append({"role": msg.api_role(), "content": content})
 
         return messages
 
@@ -188,9 +180,9 @@ class AnthropicLLMInterface(LLMInterface):
         """
         messages = []
 
-        # Convert conversation history from OpenAI to Anthropic format
+        # Convert neutral conversation history to Anthropic format
         if conversation_history:
-            messages = self._convert_openai_to_anthropic_messages(conversation_history)
+            messages = self._serialize_history(conversation_history)
 
         # Add current user message if provided
         if user_message is not None:
@@ -598,254 +590,3 @@ class AnthropicLLMInterface(LLMInterface):
         except Exception as e:
             print(f"⚠️  Cache warmup error: {e}")
             return False
-
-
-class AnthropicConversationManager(ConversationManager):
-    """
-    Conversation Manager for Anthropic Messages API.
-
-    Extends ConversationManager to handle Anthropic-specific message formatting,
-    including proper tool_use and tool_result content blocks.
-    """
-
-    def __init__(self, llm_interface: AnthropicLLMInterface):
-        """
-        Initialize conversation manager.
-
-        Args:
-            llm_interface: Anthropic LLM interface to use for queries
-        """
-        super().__init__(llm_interface)
-
-    def add_message(self, role: str, content: str, images: Optional[list] = None, source: Optional[str] = None):
-        """
-        Add a message in Anthropic content block format.
-
-        Args:
-            role: Message role ('user' or 'assistant')
-            content: Message content text
-            images: Optional list of image dicts for vision queries.
-                    Each dict: {"type": "base64", "data": "...", "media_type": "image/jpeg"}
-            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
-        """
-        if images:
-            content_blocks = []
-            if content:
-                content_blocks.append({"type": "text", "text": content})
-            for img in images:
-                content_blocks.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": img.get("media_type", "image/jpeg"),
-                        "data": img["data"]
-                    }
-                })
-            self.conversation_history.append(HistoryMessage(role=role, content=content_blocks, source=source))
-        else:
-            self.conversation_history.append(HistoryMessage(role=role, content=content, source=source))
-
-    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None, source: Optional[str] = None):
-        """
-        Query method with automatic tool call chaining.
-
-        Overrides parent to use Anthropic-specific message handling:
-        - Uses history-only approach (current_message=None after first query)
-        - Stores assistant messages with content blocks instead of strings
-
-        Args:
-            user_message: User's message (use empty string for system-initiated queries)
-            tool_manager: Optional ToolManager instance for tool execution
-            streaming: If True, streams content chunks. If False, yields complete responses.
-            images: Optional list of image dicts for vision queries
-            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
-
-        Yields:
-            ResponseEvent subclasses
-        """
-        try:
-            tools = None
-            if tool_manager and config.tools.enable_tools:
-                tools = tool_manager.get_openai_tools()
-
-            # Add user message once at the start
-            if user_message or images:
-                self.add_message("user", user_message, images=images, source=source)
-
-            current_message = None  # Anthropic uses history only (no separate current message)
-
-            # Keep looping until we get a final text response (no more tool calls)
-            while True:
-                accumulated_content = ""
-
-                # Query LLM and stream events
-                for event in self.llm_interface.query(
-                    current_message,
-                    self.conversation_history,
-                    tools,
-                    streaming=streaming
-                ):
-                    # Handle different event types
-                    if isinstance(event, ThinkingChunk):
-                        # Pass through thinking chunks to caller
-                        yield event
-
-                    elif isinstance(event, ContentChunk):
-                        accumulated_content += event.content
-                        # Pass through content chunks
-                        yield event
-
-                    elif isinstance(event, Complete):
-                        # Conversation turn complete - add assistant message if we have content
-                        # Store in Anthropic format (content blocks)
-                        if accumulated_content:
-                            self.conversation_history.append(HistoryMessage(
-                                role="assistant",
-                                content=[{"type": "text", "text": accumulated_content}],
-                            ))
-                        yield event
-                        return  # Exit generator
-
-                    elif isinstance(event, ToolCallsRequested):
-                        # Check if we should speak pre-tool dialogue
-                        first_tool_name = event.tool_calls[0]['function']['name']
-                        should_speak_pre_tool = tool_manager.get_tool_pre_tool_speak(first_tool_name)
-
-                        if event.pre_tool_content:
-                            if streaming:
-                                # Streaming: pre-tool chunks were already yielded with is_final=False
-                                # Flush the buffer by sending an empty chunk with is_final=True
-                                # This must happen regardless of should_speak_pre_tool since
-                                # the chunks were already streamed to the console output plugin
-                                # which needs is_final to release its print lock.
-                                yield ContentChunk(content="", is_final=True)
-                            elif should_speak_pre_tool:
-                                # Non-streaming: pre-tool content wasn't yielded yet, yield it now
-                                yield ContentChunk(content=event.pre_tool_content, is_final=True)
-
-                            if not should_speak_pre_tool:
-                                print(f"   🎭 Pre-tool dialogue (suppressed): \"{event.pre_tool_content}\"")
-
-                        # Handle tool call chain (uses Anthropic-specific implementation)
-                        yield from self._handle_tool_calls(
-                            event.tool_calls,
-                            event.pre_tool_content,
-                            tool_manager,
-                            tools,
-                            should_speak_pre_tool
-                        )
-
-                        # Signal continuation
-                        yield Continuation()
-
-                        break  # Exit inner loop, continue outer while loop
-
-        except Exception as e:
-            print(f"   ❌ Query error: {e}")
-            import traceback
-            traceback.print_exc()
-            # Yield as a non-final chunk so the following Complete() event closes
-            # the streaming buffer. Marking it is_final=True here would close the
-            # buffer prematurely, causing Complete() to emit a second empty message.
-            yield ContentChunk(
-                content="I'm having trouble processing your request right now.",
-                is_final=False
-            )
-            yield Complete()
-            return  # Exit generator to prevent infinite retry loop
-
-    def _handle_tool_calls(self, tool_calls: List[Dict], pre_tool_content: Optional[str],
-                          tool_manager: ToolManager, tools: List[Dict], should_speak_pre_tool: bool):
-        """
-        Execute tool calls and format history for Anthropic API.
-
-        Anthropic requires:
-        - Assistant messages with tool calls use content blocks
-        - Tool results are sent as user messages with tool_result blocks
-
-        Args:
-            tool_calls: List of tool calls to execute (in OpenAI format)
-            pre_tool_content: Optional text content before tool calls
-            tool_manager: ToolManager instance
-            tools: Tool definitions for OpenAI format
-            should_speak_pre_tool: Whether pre-tool dialogue should be included in history
-
-        Yields:
-            ToolExecuting and ToolResult events
-        """
-        # Build assistant message content blocks in Anthropic format
-        content_blocks = []
-        tool_result_blocks = []
-
-        # Always include pre-tool text in history to faithfully represent the
-        # model's output. The Anthropic API expects the assistant message to
-        # match what the model actually generated (text + tool_use). Omitting
-        # the text block can cause the continuation request to hang or fail.
-        # The should_speak_pre_tool flag only controls whether text is spoken
-        # aloud, not whether it's recorded in conversation history.
-        if pre_tool_content:
-            content_blocks.append({"type": "text", "text": pre_tool_content})
-
-        # Execute all tools and build blocks
-        for tool_call in tool_calls:
-            function_name = tool_call['function']['name']
-            function_args = tool_call['function']['arguments']
-            tool_call_id = tool_call.get('id', '')
-
-            print(f"   🔧 Tool detected: {function_name}")
-            print(f"   📋 Arguments: {function_args}")
-
-            # Notify execution start
-            yield ToolExecuting(
-                tool_name=function_name,
-                tool_args=function_args,
-                tool_call_id=tool_call_id,
-            )
-
-            # Execute tool
-            tool_result = tool_manager.execute_tool(function_name, function_args)
-            print(f"   🔧 Tool result: {tool_result.response}")
-
-            # Parse arguments for tool_use block
-            args_dict = function_args
-            if isinstance(function_args, str):
-                try:
-                    args_dict = json.loads(function_args)
-                except json.JSONDecodeError:
-                    args_dict = {}
-
-            # Add tool_use block to assistant message
-            content_blocks.append({
-                "type": "tool_use",
-                "id": tool_call_id,
-                "name": function_name,
-                "input": args_dict
-            })
-
-            # Add tool_result block for user message
-            tool_result_blocks.append({
-                "type": "tool_result",
-                "tool_use_id": tool_call_id,
-                "content": tool_result.response if tool_result.success else f"Error: {tool_result.response}"
-            })
-
-            # Notify execution complete
-            yield ToolResult(
-                tool_name=function_name,
-                result=tool_result.response,
-                success=tool_result.success,
-                tool_call_id=tool_call_id,
-            )
-
-        # Add assistant message with tool_use blocks to history
-        self.conversation_history.append(HistoryMessage(
-            role="assistant",
-            content=content_blocks,
-        ))
-
-        # Add user message with tool_result blocks to history
-        self.conversation_history.append(HistoryMessage(
-            role="user",
-            content=tool_result_blocks,
-        ))
-

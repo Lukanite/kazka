@@ -26,8 +26,7 @@ from core.tool_manager import ToolManager
 from core.memory_manager import MemoryManager
 from core.config import config
 
-# Import Anthropic implementations conditionally
-from core.anthropic_llm_interface import AnthropicLLMInterface, AnthropicConversationManager
+from core.anthropic_llm_interface import AnthropicLLMInterface
 
 
 class AssistantEngine:
@@ -50,15 +49,15 @@ class AssistantEngine:
         # Core configuration
         self.config = engine_config or config
 
-        # Initialize LLM systems - choose appropriate backend based on config
+        # Initialize LLM systems - choose appropriate backend based on config.
+        # The conversation manager is shared; only the wire format differs.
         if self.config.network.api_type.lower() == "anthropic":
             print("🤖 Using Anthropic Messages API backend")
             self.llm_interface = AnthropicLLMInterface()
-            self.conversation_manager = AnthropicConversationManager(self.llm_interface)
         else:
             print("🤖 Using OpenAI-compatible API backend")
             self.llm_interface = LLMInterface()
-            self.conversation_manager = ConversationManager(self.llm_interface)
+        self.conversation_manager = ConversationManager(self.llm_interface)
 
         self.tool_manager = ToolManager() if self.config.tools.enable_tools else None
 
