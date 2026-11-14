@@ -718,7 +718,7 @@ class ConversationManager:
         else:
             self.conversation_history.append(HistoryMessage(role=role, content=content, source=source))
 
-    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None, source: Optional[str] = None):
+    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None, source: Optional[str] = None, role: str = "user"):
         """
         Unified query method with automatic tool call chaining.
 
@@ -738,6 +738,8 @@ class ConversationManager:
             streaming: If True, streams content chunks. If False, yields complete responses.
             images: Optional list of image dicts for vision queries
             source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
+            role: "user" for user input, or "system" for a platform notification
+                  (e.g. a self-wake firing) that the model should respond to
 
         Yields:
             ResponseEvent subclasses
@@ -747,9 +749,9 @@ class ConversationManager:
             if tool_manager and config.tools.enable_tools:
                 tools = tool_manager.get_openai_tools()
 
-            # Add user message once at the start
+            # Add the turn's opening message once at the start
             if user_message or images:
-                self.add_message("user", user_message, images=images, source=source)
+                self.add_message(role, user_message, images=images, source=source)
 
             # Keep looping until we get a final text response (no more tool calls)
             while True:

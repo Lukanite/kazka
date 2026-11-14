@@ -379,7 +379,8 @@ class AssistantEngine:
             traceback.print_exc()
             return None
 
-    def _process_input_internal(self, text: str, metadata: Dict, images: Optional[list] = None):
+    def _process_input_internal(self, text: str, metadata: Dict, images: Optional[list] = None,
+                                role: str = "user"):
         """
         Process user input through LLM (internal - called by engine thread only).
 
@@ -387,9 +388,11 @@ class AssistantEngine:
         Supports both streaming and non-streaming modes based on config.
 
         Args:
-            text: User input text
+            text: User input text, or the notification text for system turns
             metadata: Input metadata
             images: Optional list of image dicts for vision queries
+            role: "user" for user input, "system" for platform notifications
+                  such as a self-wake firing
         """
         # Notify service plugins that an interaction is starting
         self._notify_service_plugins("on_interaction_start", text, metadata, images)
@@ -399,9 +402,9 @@ class AssistantEngine:
             use_streaming = getattr(config.network, 'enable_streaming', False)
 
             if use_streaming:
-                self._process_input_streaming(text, metadata, images)
+                self._process_input_streaming(text, metadata, images, role)
             else:
-                self._process_input_non_streaming(text, metadata, images)
+                self._process_input_non_streaming(text, metadata, images, role)
 
         except Exception as e:
             print(f"❌ LLM query error: {e}")
@@ -411,8 +414,13 @@ class AssistantEngine:
                 "I'm having trouble processing your request right now.",
                 metadata
             )
+        finally:
+            # Always close the interaction, even on error, so service plugins
+            # (e.g. the sleep watchdog's idle timer) don't stay paused.
+            self._notify_service_plugins("on_interaction_end")
 
-    def _process_input_non_streaming(self, text: str, metadata: Dict, images: Optional[list] = None):
+    def _process_input_non_streaming(self, text: str, metadata: Dict, images: Optional[list] = None,
+                                      role: str = "user"):
         """
         Process input with non-streaming LLM responses (original behavior).
 
@@ -420,12 +428,13 @@ class AssistantEngine:
             text: User input text
             metadata: Input metadata
             images: Optional list of image dicts for vision queries
+            role: Role of the turn's opening message ("user" or "system")
         """
         from core.llm_interface import ContentChunk, ThinkingChunk, ToolExecuting, ToolResult
 
         # Query LLM with tools (yields ResponseEvent objects)
         for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=False, images=images,
-                                                                source=metadata.get('source')):
+                                                                source=metadata.get('source'), role=role):
             # Broadcast thinking events unconditionally, plugins decide
             if isinstance(event, ThinkingChunk) and event.content:
                 thinking_metadata = {**metadata, 'is_thinking': True}
@@ -438,10 +447,9 @@ class AssistantEngine:
             elif isinstance(event, ToolResult):
                 self._broadcast_tool_result_internal(event, metadata)
 
-        # Notify service plugins that interaction is complete
-        self._notify_service_plugins("on_interaction_end")
 
-    def _process_input_streaming(self, text: str, metadata: Dict, images: Optional[list] = None):
+    def _process_input_streaming(self, text: str, metadata: Dict, images: Optional[list] = None,
+                                  role: str = "user"):
         """
         Process input with streaming LLM responses for real-time output.
 
@@ -449,12 +457,13 @@ class AssistantEngine:
             text: User input text
             metadata: Input metadata
             images: Optional list of image dicts for vision queries
+            role: Role of the turn's opening message ("user" or "system")
         """
         from core.llm_interface import ContentChunk, ThinkingChunk, Complete, ToolExecuting, ToolResult
 
         # Query LLM with streaming (yields ResponseEvent objects)
         for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=True, images=images,
-                                                                source=metadata.get('source')):
+                                                                source=metadata.get('source'), role=role):
             # Process ThinkingChunk events - broadcast unconditionally, plugins decide
             if isinstance(event, ThinkingChunk):
                 thinking_metadata = {**metadata, 'is_thinking': True}
@@ -475,8 +484,6 @@ class AssistantEngine:
                 # Send empty chunk with is_final=True to close out any streaming buffers
                 self._broadcast_output_chunk_internal("", metadata, is_final=True)
 
-        # Notify service plugins that interaction is complete
-        self._notify_service_plugins("on_interaction_end")
 
     def _broadcast_output_internal(self, text: str, metadata: Dict):
         """
@@ -902,36 +909,28 @@ class AssistantEngine:
             delay_description: The human-readable delay that was set
             reason: The assistant's note to itself about why it scheduled the wake
         """
-        from core.llm_interface import ContentChunk
+        from datetime import datetime
 
-        tool_message = f"schedule_self_wake: The wake delay set for '{delay_description}' has now completed (ID: {timer_id})."
+        # Include the current time: a wake can fire hours after it was set,
+        # and the model has no other sense of how much time has passed.
+        now = datetime.now().astimezone()
+        notice = (f"schedule_self_wake: The wake you set for '{delay_description}' has fired "
+                  f"(ID: {timer_id}). It is now {now:%A %Y-%m-%d %H:%M %Z}.")
         if reason:
             # The conversation may have been reset (sleep cycle) since scheduling,
             # so the reason is the only reliable record of why this wake exists.
-            tool_message += f" Your reason for scheduling it: {reason}"
+            notice += f" Your reason for scheduling it: {reason}"
         print(f"\n⏰ WAKE-UP TRIGGERED (ID: {timer_id}):")
-        print(f"   🔧 Tool message: \"{tool_message}\"")
-
-        # Inject as a system message: the timer is a platform event, not user input.
-        # This avoids the spoofing risk of "user" role and is structurally valid
-        # (no tool_call_id required, unlike "tool" role).
-        self.conversation_manager.add_message("system", tool_message)
+        print(f"   🔧 Notice: \"{notice}\"")
 
         wake_metadata = {'source': 'WAKE_TIMER', 'wake_id': timer_id, 'delay_description': delay_description,
                          'reason': reason}
 
-        # Notify service plugins so they can react the same as for user-initiated
-        # turns (pause idle tracking, mirror to UI, etc.). Source disambiguates.
-        self._notify_service_plugins("on_interaction_start", tool_message, wake_metadata, None)
-
-        try:
-            # Empty string signals system-initiated query; the notification is already in history.
-            for event in self.conversation_manager.query_with_tools("", self.tool_manager, streaming=False):
-                # Only broadcast ContentChunk events with actual content
-                if isinstance(event, ContentChunk) and event.content:
-                    self._broadcast_output_internal(event.content, wake_metadata)
-        finally:
-            self._notify_service_plugins("on_interaction_end")
+        # Run it as a normal turn opened by a system message: the timer is a
+        # platform event, not user input. Sharing the input path gives wakes
+        # streaming, tool/thinking events and error handling for free, and
+        # service plugins see on_interaction_start/end (source disambiguates).
+        self._process_input_internal(notice, wake_metadata, role="system")
 
     # =========================================================================
     # Status & Monitoring
