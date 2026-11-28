@@ -278,3 +278,25 @@ class TurnFinishedRequest(EngineRequest):
     def execute(self, engine: 'AssistantEngine') -> None:
         engine._finish_turn(self.turn_id)
         return None
+
+
+@dataclass
+class TurnEditRequest(EngineRequest):
+    """An output plugin reporting where the user stopped perceiving a cancelled turn."""
+    turn_id: str = ""
+    reporter: str = ""
+    edit: Any = None  # Optional[TurnEdit]; None means "presented everything it got"
+
+    def execute(self, engine: 'AssistantEngine') -> None:
+        engine._record_turn_edit(self.turn_id, self.reporter, self.edit)
+        return None
+
+
+@dataclass
+class EditDeadlineRequest(EngineRequest):
+    """Stop waiting for output plugins to report edits for a cancelled turn."""
+    turn_id: str = ""
+
+    def execute(self, engine: 'AssistantEngine') -> None:
+        engine._edit_deadline(self.turn_id)
+        return None

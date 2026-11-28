@@ -195,12 +195,25 @@ class OutputPlugin(ABC):
 
         Default: discard buffered chunks. Overrides should call super().
 
+        The return value says where the user stopped perceiving the turn
+        through this output (see core/turn.py, "Edits"):
+        - None: they got everything this plugin was given
+        - TurnEdit(message_id, heard_text): they got this far — heard_text is
+          a prefix of that message's text (chunks carry metadata['message_id'])
+        - EDIT_DEFERRED: not known yet; call engine.report_turn_edit() exactly
+          once when it is (e.g. when playback stops). The next input waits
+          briefly for it.
+
         Args:
             turn_id: ID of the cancelled turn (also in metadata['turn_id'])
             metadata: The turn's metadata
+
+        Returns:
+            None, a TurnEdit, or EDIT_DEFERRED
         """
         self._chunk_buffer = ""
         self._metadata_buffer = {}
+        return None
 
     def tool_call(self, event, metadata: Dict[str, Any]):
         """
@@ -397,6 +410,7 @@ class QueuedOutputPlugin(OutputPlugin):
             self.output_queue.put(item)
 
         self.interrupt_current()
+        return None
 
     def interrupt_current(self):
         """

@@ -30,6 +30,8 @@ function setStatus(cls, text) {
 function appendUser(text, images) {
   // Remove editable status from previous user bubble
   if (lastUserEl) lastUserEl.classList.remove('editable');
+  // Earlier replies can no longer be marked as read up to a point
+  log.querySelectorAll('.msg.assistant[title]').forEach((el) => el.removeAttribute('title'));
 
   const el = document.createElement('div');
   el.className = 'msg user editable';
@@ -221,6 +223,101 @@ function startAssistantBubble(source) {
   log.appendChild(currentMsg);
   return body;
 }
+
+// ---------------------------------------------------------------------------
+// "Stopped reading here" marks
+//
+// Clicking a word in the latest reply marks where you stopped reading. The
+// next message you send carries the mark, and the engine rewrites the reply
+// in Kazka's memory to end there (later text in that turn is dropped).
+// ---------------------------------------------------------------------------
+
+let mark = null;  // {bubble, messageId, heardText} for the latest reply, until sent
+
+function isMarkable(bubble) {
+  if (!bubble.dataset.messageId || bubble === currentMsg) return false;
+  // Only the latest turn: no user message after it yet
+  return !lastUserEl || !!(lastUserEl.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING);
+}
+
+function caretAt(x, y) {
+  if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(x, y);
+    return p ? { node: p.offsetNode, offset: p.offset } : null;
+  }
+  if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(x, y);
+    return r ? { node: r.startContainer, offset: r.startOffset } : null;
+  }
+  return null;
+}
+
+// Character offset in the bubble's full text under a click, or null
+function clickOffset(body, e) {
+  const caret = caretAt(e.clientX, e.clientY);
+  if (!caret || !body.contains(caret.node)) return null;
+  let offset = 0;
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.parentElement && node.parentElement.classList.contains('mark-pin')) continue;
+    if (node === caret.node) return offset + caret.offset;
+    offset += node.textContent.length;
+  }
+  return null;
+}
+
+// Show the reply split at `offset`: read text, a pin, then dimmed unread text
+function renderMark(bubble, offset) {
+  const body = bubble.querySelector('.body');
+  const full = bubble.dataset.fullText !== undefined ? bubble.dataset.fullText : body.textContent;
+  bubble.dataset.fullText = full;
+  body.textContent = '';
+  body.appendChild(document.createTextNode(full.slice(0, offset)));
+  const pin = document.createElement('span');
+  pin.className = 'mark-pin';
+  pin.textContent = '⏸';
+  pin.title = 'Stopped reading here (click to clear)';
+  body.appendChild(pin);
+  const rest = document.createElement('span');
+  rest.className = 'unheard';
+  rest.textContent = full.slice(offset);
+  body.appendChild(rest);
+  bubble.classList.add('marked');
+  // Later replies in the same turn count as unread too
+  for (let el = bubble.nextElementSibling; el && !el.classList.contains('user'); el = el.nextElementSibling) {
+    if (el.classList.contains('assistant')) el.classList.add('unheard-all');
+  }
+  return full.slice(0, offset);
+}
+
+function clearMark() {
+  if (!mark) return;
+  const { bubble } = mark;
+  bubble.querySelector('.body').textContent = bubble.dataset.fullText;
+  delete bubble.dataset.fullText;
+  bubble.classList.remove('marked');
+  log.querySelectorAll('.msg.assistant.unheard-all').forEach((el) => el.classList.remove('unheard-all'));
+  mark = null;
+}
+
+log.addEventListener('click', (e) => {
+  const bubble = e.target.closest('.msg.assistant');
+  if (!bubble || !isMarkable(bubble)) return;
+  if (!window.getSelection().isCollapsed) return;  // Selecting text, not marking
+  if (e.target.closest('.mark-pin')) { clearMark(); return; }
+
+  const body = bubble.querySelector('.body');
+  let offset = clickOffset(body, e);
+  if (offset === null) return;
+  // Count the clicked word as read
+  const full = bubble.dataset.fullText !== undefined ? bubble.dataset.fullText : body.textContent;
+  while (offset < full.length && !/\s/.test(full[offset])) offset++;
+  if (offset >= full.length) { clearMark(); return; }  // Read it all
+
+  clearMark();
+  const heardText = renderMark(bubble, offset);
+  mark = { bubble, messageId: bubble.dataset.messageId, heardText };
+});
 
 function appendError(text) {
   const el = document.createElement('div');
@@ -481,10 +578,23 @@ function connect() {
           thinkingText = '';
         }
       }
+      if (msg.message_id && !currentMsg.dataset.messageId) {
+        currentMsg.dataset.messageId = msg.message_id;
+        currentMsg.title = 'Click where you stopped reading, then reply';
+      }
       const body = currentMsg._body || currentMsg.querySelector('.body');
       body.textContent += msg.text;
+      if (msg.interrupted) { currentMsg.classList.add('interrupted'); }  // Replayed cut-off reply
       if (msg.is_final) { currentMsg = null; }
       log.scrollTop = log.scrollHeight;
+
+    } else if (msg.type === 'marked') {
+      // A reply someone marked as read up to a point (replay, or another tab)
+      const bubble = log.querySelector(`.msg.assistant[data-message-id="${CSS.escape(msg.message_id)}"]`);
+      if (bubble && !bubble.classList.contains('marked')) {
+        const full = bubble.querySelector('.body').textContent;
+        if (full.startsWith(msg.heard_text)) renderMark(bubble, msg.heard_text.length);
+      }
 
     } else if (msg.type === 'thinking') {
       thinkingText += msg.text;
@@ -525,6 +635,7 @@ function connect() {
     } else if (msg.type === 'clear') {
       log.innerHTML = '';
       currentMsg = null;
+      mark = null;
       lastUserEl = null;
       thinkingText = '';
       if (thinkingEl) { thinkingEl.remove(); thinkingEl = null; }
@@ -547,6 +658,7 @@ function connect() {
         log.removeChild(log.lastChild);
       }
       currentMsg = null;
+      mark = null;
       thinkingText = '';
       if (thinkingEl) { thinkingEl.remove(); thinkingEl = null; }
       // Update lastUserEl to the new last user bubble
@@ -657,6 +769,11 @@ function send() {
 
   const payload = { type: 'text_input', text };
   if (images) payload.images = images;
+  if (mark) {
+    payload.edit = { message_id: mark.messageId, heard_text: mark.heardText };
+    mark.bubble.querySelector('.mark-pin').title = 'Stopped reading here';
+    mark = null;  // Sent: the mark stays visible but is no longer editable
+  }
   ws.send(JSON.stringify(payload));
 
   appendUser(text, images);

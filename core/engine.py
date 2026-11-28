@@ -28,12 +28,17 @@ from core.requests import (
     CancelTurnRequest,
     TurnEventRequest,
     TurnFinishedRequest,
+    TurnEditRequest,
+    EditDeadlineRequest,
 )
 from core.llm_interface import (
     LLMInterface, ConversationManager,
     ContentChunk, ThinkingChunk, Complete, ToolExecuting, ToolResult,
 )
-from core.turn import ActiveTurn, TurnState, new_id
+from core.turn import (
+    ActiveTurn, TurnState, new_id,
+    TurnEdit, TurnRecord, PendingEdits, EDIT_DEFERRED, choose_cut,
+)
 from core.tool_manager import ToolManager
 from core.memory_manager import MemoryManager
 from core.config import config
@@ -45,6 +50,11 @@ from core.anthropic_llm_interface import AnthropicLLMInterface
 # committing without its result. Tools are normally quick; this only bounds
 # a hung one.
 TOOL_CANCEL_GRACE_SECONDS = 10.0
+
+# How long to wait for output plugins to report where the user stopped
+# perceiving a cancelled turn (see core/turn.py, "Edits") before the next
+# input goes ahead without their report.
+EDIT_REPORT_TIMEOUT_SECONDS = 2.0
 
 
 class AssistantEngine:
@@ -109,9 +119,14 @@ class AssistantEngine:
         # before inputs that were queued behind the cancelled turn.
         self._deferred: Deque[EngineRequest] = deque()
         self._deferred_priority: Deque[EngineRequest] = deque()
-        # Last turn's id + metadata, so a cancel can still stop outputs that
-        # are presenting a turn that already finished generating (TTS lag).
-        self._last_turn: Optional[tuple] = None
+        # The most recent turn, so a cancel can still stop outputs presenting
+        # a turn that already finished generating (TTS lag), and edits can
+        # rewrite it.
+        self._last_turn: Optional[TurnRecord] = None
+        # Edits collected for a cancelled turn, applied before the next
+        # request that touches history. Inputs wait until every output that
+        # deferred its report has reported (or EDIT_REPORT_TIMEOUT_SECONDS).
+        self._pending_edits: Optional[PendingEdits] = None
 
         # Print lock for synchronized console output
         # Used to prevent interleaving when streaming output
@@ -151,6 +166,22 @@ class AssistantEngine:
             reason: Short description for logs (e.g. "keyboard", "barge-in")
         """
         self.request_queue.put(CancelTurnRequest(reason=reason))
+
+    def report_turn_edit(self, turn_id: str, reporter: str, edit: Optional[TurnEdit]):
+        """
+        Report where the user stopped perceiving a cancelled turn (async).
+        Thread-safe - can be called from any thread.
+
+        For output plugins whose on_cancel() returned EDIT_DEFERRED. Each such
+        plugin must call this exactly once per cancel.
+
+        Args:
+            turn_id: The cancelled turn
+            reporter: The reporting plugin's name
+            edit: Where the user stopped, or None if they got everything this
+                  plugin was given
+        """
+        self.request_queue.put(TurnEditRequest(turn_id=turn_id, reporter=reporter, edit=edit))
 
     def undo_turn(self):
         """
@@ -367,6 +398,15 @@ class AssistantEngine:
                 lane.append(request)
                 return
 
+        if request.waits_for_turn:
+            pending = self._pending_edits
+            if pending is not None and not pending.ready and not request.cancels_turn:
+                # Still waiting for outputs to say where the user stopped
+                self._deferred.append(request)
+                return
+            # History is about to be read or changed: settle the last turn first
+            self._resolve_edits(self._take_user_edit(request))
+
         try:
             # Execute the request
             result = request.execute(self)
@@ -476,7 +516,7 @@ class AssistantEngine:
             turn.thread = threading.Thread(target=self._turn_worker, args=(turn,),
                                            daemon=True, name=f"Turn-{turn_id}")
             self._turn = turn
-            self._last_turn = (turn_id, metadata)
+            self._last_turn = TurnRecord(turn_id=turn_id, metadata=metadata, broadcast=turn.broadcast)
             turn.thread.start()
         except Exception as e:
             print(f"❌ Failed to start turn: {e}")
@@ -531,6 +571,8 @@ class AssistantEngine:
                 self._broadcast_output_internal(event.content, thinking_metadata)
 
         elif isinstance(event, ContentChunk):
+            if event.content and event.message_id:
+                turn.broadcast[event.message_id] = turn.broadcast.get(event.message_id, "") + event.content
             chunk_metadata = {**metadata, 'message_id': event.message_id}
             if turn.streaming:
                 self._broadcast_output_chunk_internal(event.content, chunk_metadata, event.is_final)
@@ -567,6 +609,12 @@ class AssistantEngine:
         self.conversation_manager.commit(messages)
         self._turn = None
 
+        record = self._last_turn
+        if record is not None and record.turn_id == turn_id:
+            record.message_ids = [m.message_id for m in messages]
+            record.assistant_ids = [m.message_id for m in messages if m.role == "assistant"]
+            record.cancelled = turn.token.cancelled
+
         if turn.token.cancelled:
             print(f"⏹️  Turn {turn_id} cancelled ({turn.token.reason or 'no reason'}); "
                   f"kept {len(messages)} message(s)")
@@ -591,7 +639,7 @@ class AssistantEngine:
             # Nothing generating, but outputs may still be presenting the
             # last turn (TTS speaks far slower than the LLM writes).
             if self._last_turn is not None:
-                self._notify_outputs_cancel(*self._last_turn)
+                self._notify_outputs_cancel(self._last_turn.turn_id, self._last_turn.metadata)
             return True
 
         if not turn.token.cancelled:
@@ -616,19 +664,119 @@ class AssistantEngine:
         return False
 
     def _notify_outputs_cancel(self, turn_id: str, metadata: Dict):
-        """Tell output plugins that handled a turn to stop presenting it."""
-        for plugin in self.output_plugins.values():
+        """
+        Tell output plugins that handled a turn to stop presenting it, and
+        start collecting their edits (where the user stopped perceiving it).
+        """
+        pending = self._pending_edits
+        if pending is None or pending.turn_id != turn_id:
+            pending = PendingEdits(turn_id=turn_id)
+            self._pending_edits = pending
+
+        for name, plugin in self.output_plugins.items():
             try:
-                if plugin.should_handle(metadata):
-                    plugin.on_cancel(turn_id, metadata)
+                if not plugin.should_handle(metadata):
+                    continue
+                result = plugin.on_cancel(turn_id, metadata)
             except Exception as e:
                 print(f"⚠️  Error cancelling output {plugin.name}: {e}")
+                continue
+            if result is EDIT_DEFERRED:
+                pending.awaiting.add(name)
+            elif isinstance(result, TurnEdit):
+                pending.edits.append(TurnEdit(result.message_id, result.heard_text,
+                                              result.kind, reporter=name))
+
+        if pending.awaiting and pending.timer is None:
+            timer = threading.Timer(
+                EDIT_REPORT_TIMEOUT_SECONDS,
+                lambda: self.request_queue.put(EditDeadlineRequest(turn_id=turn_id)),
+            )
+            timer.daemon = True
+            pending.timer = timer
+            timer.start()
+
+    def _record_turn_edit(self, turn_id: str, reporter: str, edit: Optional[TurnEdit]):
+        """Store an edit reported by an output plugin that deferred its report."""
+        pending = self._pending_edits
+        if pending is None or pending.turn_id != turn_id or reporter not in pending.awaiting:
+            return  # Late report (deadline passed, or already resolved)
+        pending.awaiting.discard(reporter)
+        if isinstance(edit, TurnEdit):
+            pending.edits.append(TurnEdit(edit.message_id, edit.heard_text, edit.kind, reporter=reporter))
+        if pending.ready and pending.timer is not None:
+            pending.timer.cancel()
+
+    def _edit_deadline(self, turn_id: str):
+        """Give up waiting for edit reports; the next input proceeds without them."""
+        pending = self._pending_edits
+        if pending is None or pending.turn_id != turn_id or pending.ready:
+            return
+        print(f"   ⚠️  No edit report from {', '.join(sorted(pending.awaiting))} "
+              f"for turn {turn_id}; continuing without it")
+        pending.awaiting.clear()
+
+    def _take_user_edit(self, request: EngineRequest) -> Optional[TurnEdit]:
+        """Pull a user-marked edit (e.g. from the web UI) off an input request."""
+        if not isinstance(request, ProcessInputRequest):
+            return None
+        raw = request.metadata.pop('edit', None)
+        if (isinstance(raw, dict) and isinstance(raw.get('message_id'), str)
+                and isinstance(raw.get('heard_text'), str)):
+            return TurnEdit(raw['message_id'], raw['heard_text'], kind="user_marked",
+                            reporter=request.metadata.get('plugin', ''))
+        return None
+
+    def _resolve_edits(self, user_edit: Optional[TurnEdit] = None):
+        """
+        Apply the winning edit to the last turn (see core/turn.py, "Edits").
+
+        Runs before any request that reads or changes history, so the
+        rewrite always lands before the conversation moves on.
+        """
+        pending = self._pending_edits
+        self._pending_edits = None
+        if pending is not None and pending.timer is not None:
+            pending.timer.cancel()
+
+        record = self._last_turn
+        if record is None or not record.message_ids:
+            return
+        edits = pending.edits if pending is not None and pending.turn_id == record.turn_id else []
+        if not edits and user_edit is None and not record.cancelled:
+            return
+
+        cut = choose_cut(record, edits, user_edit)
+        # Settled: later requests leave this turn alone (a later cancel of it,
+        # e.g. TTS still speaking, can still report new edits).
+        record.cancelled = False
+        if cut is None:
+            return
+        if self.conversation_manager.apply_cut(record.message_ids, cut.message_id, cut.heard_text):
+            heard = cut.heard_text if len(cut.heard_text) <= 60 else "…" + cut.heard_text[-60:]
+            print(f"   ✂️  Turn {record.turn_id} rewritten to what the user got "
+                  f"(from {cut.reporter or cut.kind}): \"{heard}\"")
+            # The record now describes the rewritten turn
+            remaining = {m.message_id for m in self.conversation_manager.conversation_history}
+            record.message_ids = [i for i in record.message_ids if i in remaining]
+            record.assistant_ids = [i for i in record.assistant_ids if i in remaining]
 
     def _drain_deferred(self):
-        """Run requests that were held back by a turn, until one starts another turn."""
-        while self._turn is None and (self._deferred_priority or self._deferred) and self.running:
-            lane = self._deferred_priority if self._deferred_priority else self._deferred
-            self._execute_request(lane.popleft())
+        """
+        Run requests that were held back, until one starts another turn.
+
+        Priority requests (shutdown, reset, ...) only wait for the turn; inputs
+        also wait for outputs to report edits for a cancelled turn.
+        """
+        while self.running and self._turn is None:
+            pending = self._pending_edits
+            if self._deferred_priority:
+                request = self._deferred_priority.popleft()
+            elif self._deferred and (pending is None or pending.ready):
+                request = self._deferred.popleft()
+            else:
+                break
+            self._execute_request(request)
 
     def _broadcast_output_internal(self, text: str, metadata: Dict):
         """
@@ -818,6 +966,7 @@ class AssistantEngine:
         """
         # Clear conversation history (the LLM message list)
         self.conversation_manager.clear_history()
+        self._last_turn = None
 
         # Reset system prompt to clean base (avoid double-injection)
         resume_history = self.memory_manager.get_resume_history(config.memory.resume_history_count)
@@ -847,6 +996,7 @@ class AssistantEngine:
         if not removed:
             print("Nothing to undo.")
             return
+        self._last_turn = None
 
         print("Last turn undone.")
         self._notify_service_plugins("on_undo")

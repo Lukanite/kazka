@@ -22,6 +22,11 @@ def new_message_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+# Appended to interrupted assistant text when sent to the model (see the
+# system prompt), so it can tell being cut off from a deliberately short reply.
+INTERRUPTED_MARKER = "[interrupted by the user]"
+
+
 # ============================================================================
 # Response Event Classes
 # ============================================================================
@@ -135,9 +140,13 @@ class HistoryMessage:
         """
         Content as the model should see it: prefixed with a "[SOURCE]" tag
         when the message has an input source, or "[SYSTEM]" for system
-        notifications (see the system prompt). The stored content stays
-        untagged, so logs and UIs see the raw text.
+        notifications (see the system prompt). Interrupted assistant text
+        ends with INTERRUPTED_MARKER. The stored content stays untagged, so
+        logs and UIs see the raw text.
         """
+        if self.role == "assistant" and self.interrupted and isinstance(self.content, str):
+            return f"{self.content.rstrip()} {INTERRUPTED_MARKER}" if self.content.strip() \
+                else INTERRUPTED_MARKER
         tag_name = "SYSTEM" if self.role == "system" else self.source
         if not tag_name:
             return self.content
@@ -262,8 +271,8 @@ class LLMInterface:
             d: Dict[str, Any] = {"role": msg.api_role()}
             # Omit content when empty on tool-call assistant messages (some
             # APIs are picky about an empty "content" alongside tool_calls).
-            if msg.content or msg.tool_calls is None:
-                content = msg.api_content()
+            content = msg.api_content()
+            if content or msg.tool_calls is None:
                 if isinstance(content, list):
                     content = [
                         {
@@ -740,6 +749,62 @@ class ConversationManager:
     def commit(self, messages: List[HistoryMessage]):
         """Append a finished turn's messages to the history. Engine thread only."""
         self.conversation_history.extend(messages)
+
+    def apply_cut(self, turn_message_ids: List[str], message_id: str, heard_text: str) -> bool:
+        """
+        Rewrite a committed turn to end where the user stopped perceiving it.
+
+        The message ``message_id`` keeps only ``heard_text`` (which must be a
+        prefix of its text) and is marked interrupted. Later assistant text in
+        the turn is dropped. Tool calls and results are kept: the tools ran.
+        Engine thread only.
+
+        Args:
+            turn_message_ids: IDs of the turn's messages
+            message_id: Assistant message the cut falls in
+            heard_text: Prefix of that message the user perceived
+
+        Returns:
+            True if history changed, False if nothing changed or the cut was invalid.
+        """
+        in_turn = set(turn_message_ids)
+        turn = [m for m in self.conversation_history if m.message_id in in_turn]
+        cut_index = next((i for i, m in enumerate(turn)
+                          if m.message_id == message_id and m.role == "assistant"), None)
+        if cut_index is None:
+            print(f"   ⚠️  Edit ignored: message {message_id} is not in the turn")
+            return False
+
+        target = turn[cut_index]
+        full = target.content if isinstance(target.content, str) else target.extract_text()
+        if not full.startswith(heard_text):
+            # Tolerate trailing whitespace differences (e.g. a UI trimming text)
+            if full.startswith(heard_text.rstrip()):
+                heard_text = heard_text.rstrip()
+            else:
+                print(f"   ⚠️  Edit ignored: not a prefix of message {message_id}")
+                return False
+
+        changed = False
+        if heard_text != full:
+            target.content = heard_text
+            target.interrupted = True
+            changed = True
+
+        dropped = set()
+        for msg in turn[cut_index + 1:]:
+            if msg.role != "assistant":
+                continue
+            if msg.tool_calls:
+                if msg.content:
+                    msg.content = ""
+                    changed = True
+            else:
+                dropped.add(id(msg))
+        if dropped:
+            self.conversation_history = [m for m in self.conversation_history if id(m) not in dropped]
+            changed = True
+        return changed
 
     def run_turn(self, turn: 'TurnState', tool_manager: Optional[ToolManager] = None,
                  streaming: bool = False, cancel_token: Optional['CancelToken'] = None):

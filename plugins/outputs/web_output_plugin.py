@@ -56,12 +56,7 @@ class WebOutputPlugin(OutputPlugin):
             })
             return
 
-        self._server.broadcast({
-            "type": "chunk",
-            "text": text,
-            "is_final": is_final,
-            "source": metadata.get("source", "UNKNOWN"),
-        })
+        self._server.broadcast(self._chunk_message(text, is_final, metadata))
 
         # Keep parent buffer in sync so output() is correct if ever called
         self._chunk_buffer += text
@@ -85,12 +80,20 @@ class WebOutputPlugin(OutputPlugin):
             })
             return
 
-        self._server.broadcast({
+        self._server.broadcast(self._chunk_message(text, True, metadata))
+
+    @staticmethod
+    def _chunk_message(text: str, is_final: bool, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """A 'chunk' message; carries message_id so the UI can mark where the user stopped reading."""
+        message = {
             "type": "chunk",
             "text": text,
-            "is_final": True,
+            "is_final": is_final,
             "source": metadata.get("source", "UNKNOWN"),
-        })
+        }
+        if metadata.get("message_id"):
+            message["message_id"] = metadata["message_id"]
+        return message
 
     def should_handle(self, metadata: Dict[str, Any]) -> bool:
         """Broadcast everything — the web UI is an observer of the whole session."""

@@ -205,3 +205,94 @@ class ActiveTurn:
     token: CancelToken = field(default_factory=CancelToken)
     thread: Optional[threading.Thread] = None
     grace_timer: Optional[threading.Timer] = None
+    # Text actually broadcast to outputs, per message_id, in broadcast order
+    broadcast: Dict[str, str] = field(default_factory=dict)
+
+
+# ============================================================================
+# Edits: rewriting a cancelled turn to what the user actually perceived
+# ============================================================================
+#
+# When a turn is cancelled, each output plugin that presented it may report a
+# TurnEdit: "the user got as far as heard_text in message message_id". The
+# engine holds the edits until the next request that touches history (usually
+# the user's next input), picks one cut and rewrites the turn:
+#
+#   - the cut message keeps only heard_text and is marked interrupted
+#   - later assistant text in the turn is dropped; tool calls and their results
+#     are kept, because the tools really ran
+#
+# Choosing the cut: a cut the user marked themselves (web UI) wins. Otherwise
+# the earliest cut wins: believing the user heard something they didn't is
+# worse than repeating something. For a cancelled turn, what was broadcast is
+# always a candidate, since no output can have presented more than that.
+
+# Returned from OutputPlugin.on_cancel() by a plugin that will report its
+# edit later via engine.report_turn_edit() (e.g. TTS, once playback stops).
+EDIT_DEFERRED = object()
+
+
+@dataclass(frozen=True)
+class TurnEdit:
+    """Where the user stopped perceiving a turn: a prefix of one assistant message."""
+    message_id: str
+    heard_text: str
+    kind: str = "perceived"   # "perceived" (an output) or "user_marked" (the user)
+    reporter: str = ""        # Output plugin name, for logs
+
+
+@dataclass
+class TurnRecord:
+    """What the engine remembers about the most recent turn, for edits."""
+    turn_id: str
+    metadata: Dict[str, Any]
+    broadcast: Dict[str, str]
+    message_ids: List[str] = field(default_factory=list)   # Committed, in order
+    assistant_ids: List[str] = field(default_factory=list)
+    cancelled: bool = False
+
+
+@dataclass
+class PendingEdits:
+    """Edits being collected for a cancelled turn (engine thread only)."""
+    turn_id: str
+    edits: List[TurnEdit] = field(default_factory=list)
+    awaiting: set = field(default_factory=set)   # Plugins that returned EDIT_DEFERRED
+    timer: Optional[threading.Timer] = None
+
+    @property
+    def ready(self) -> bool:
+        return not self.awaiting
+
+
+def broadcast_cut(record: TurnRecord) -> Optional[TurnEdit]:
+    """The cut at the end of what was broadcast for a turn."""
+    for message_id in reversed(list(record.broadcast)):
+        if message_id in record.assistant_ids:
+            return TurnEdit(message_id, record.broadcast[message_id], reporter="broadcast")
+    if record.assistant_ids:
+        return TurnEdit(record.assistant_ids[0], "", reporter="broadcast")
+    return None
+
+
+def choose_cut(record: TurnRecord, edits: List[TurnEdit],
+               user_edit: Optional[TurnEdit] = None) -> Optional[TurnEdit]:
+    """
+    Pick the cut to apply to a turn, or None to leave it as generated.
+
+    Edits that don't point at one of the turn's assistant messages are ignored.
+    """
+    def valid(edit: Optional[TurnEdit]) -> bool:
+        return edit is not None and edit.message_id in record.assistant_ids
+
+    if valid(user_edit):
+        return user_edit
+
+    candidates = [e for e in edits if valid(e)]
+    if record.cancelled:
+        boundary = broadcast_cut(record)
+        if boundary is not None:
+            candidates.append(boundary)
+    if not candidates:
+        return None
+    return min(candidates, key=lambda e: (record.message_ids.index(e.message_id), len(e.heard_text)))

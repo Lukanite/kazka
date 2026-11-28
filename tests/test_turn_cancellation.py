@@ -21,7 +21,12 @@ from core.llm_interface import (
 )
 from core.plugin_base import OutputPlugin, QueuedOutputPlugin, ServicePlugin
 from core.tool_manager import ToolCallResult
-from core.turn import TurnState, TOOL_NOT_RUN_RESULT, TOOL_ABANDONED_RESULT
+from core.turn import (
+    TurnState, TOOL_NOT_RUN_RESULT, TOOL_ABANDONED_RESULT,
+    TurnEdit, TurnRecord, EDIT_DEFERRED, choose_cut,
+)
+from core.llm_interface import ConversationManager, INTERRUPTED_MARKER
+import core.engine as engine_module
 
 BLOCK = object()
 
@@ -79,10 +84,11 @@ class FakeToolManager:
 
 
 class RecordingOutput(OutputPlugin):
-    def __init__(self, engine):
-        super().__init__(engine, "recorder")
+    def __init__(self, engine, name="recorder"):
+        super().__init__(engine, name)
         self.chunks = []
         self.cancels = []
+        self.cancel_result = None  # What on_cancel returns (None, a TurnEdit or EDIT_DEFERRED)
 
     def start(self):
         pass
@@ -99,6 +105,8 @@ class RecordingOutput(OutputPlugin):
     def on_cancel(self, turn_id, metadata):
         super().on_cancel(turn_id, metadata)
         self.cancels.append(turn_id)
+        result = self.cancel_result
+        return result(turn_id) if callable(result) else result
 
 
 class RecordingService(ServicePlugin):
@@ -381,6 +389,233 @@ class TestQueuedOutputCancel(unittest.TestCase):
         finally:
             gate.set()
             plugin.stop()
+
+
+class EngineEditTests(EngineTurnTestCase):
+    """Edits: rewriting a cancelled turn to what the user perceived."""
+
+    def last_reply_id(self):
+        return next(m.message_id for m in reversed(self.history) if m.role == "assistant")
+
+    def test_deferred_edit_rewrites_turn_before_next_input(self):
+        llm = self.use_llm(
+            [ContentChunk("Sure. I will turn them off now."), Complete()],
+            [ContentChunk("ok"), Complete()],
+        )
+        self.engine.process_input("lights off", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+        reply_id = self.last_reply_id()
+
+        # Like TTS still speaking a finished reply: report comes later
+        self.output.cancel_result = EDIT_DEFERRED
+        self.engine.cancel_turn("test")
+        self.assertTrue(wait_until(lambda: self.output.cancels))
+
+        self.engine.process_input("wait", {'source': 'TEXT'})
+        time.sleep(0.2)
+        self.assertEqual(llm.calls, 1, "next input waits for the edit report")
+
+        self.engine.report_turn_edit(self.output.cancels[0], "recorder", TurnEdit(reply_id, "Sure. "))
+        self.assertTrue(wait_until(lambda: len(self.history) == 4))
+
+        reply = self.history[1]
+        self.assertEqual(reply.content, "Sure. ")
+        self.assertTrue(reply.interrupted)
+        self.assertEqual(reply.api_content(), f"Sure. {INTERRUPTED_MARKER}")
+        self.assertEqual(self.history[2].content, "wait")
+
+    def test_missing_report_times_out(self):
+        saved = engine_module.EDIT_REPORT_TIMEOUT_SECONDS
+        engine_module.EDIT_REPORT_TIMEOUT_SECONDS = 0.3
+        try:
+            llm = self.use_llm([ContentChunk("Hello there."), Complete()], [ContentChunk("ok"), Complete()])
+            self.engine.process_input("hi", {'source': 'TEXT'})
+            self.assertTrue(wait_until(self.turn_done))
+
+            self.output.cancel_result = EDIT_DEFERRED
+            self.engine.cancel_turn("test")
+            self.engine.process_input("again", {'source': 'TEXT'})
+            self.assertTrue(wait_until(lambda: llm.calls == 2, timeout=3))
+            self.assertEqual(self.history[1].content, "Hello there.")  # No report, no change
+        finally:
+            engine_module.EDIT_REPORT_TIMEOUT_SECONDS = saved
+
+    def test_earliest_cut_wins(self):
+        self.use_llm([ContentChunk("One. Two. Three."), Complete()], [ContentChunk("ok"), Complete()])
+        other = RecordingOutput(self.engine, name="other")
+        self.engine.register_output("other", other)
+
+        self.engine.process_input("count", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+        reply_id = self.last_reply_id()
+
+        self.output.cancel_result = TurnEdit(reply_id, "One. Two. ")
+        other.cancel_result = TurnEdit(reply_id, "One. ")
+        self.engine.cancel_turn("test")
+        self.engine.process_input("next", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: len(self.history) == 4))
+        self.assertEqual(self.history[1].content, "One. ")
+
+    def test_user_marked_edit_wins_without_cancel(self):
+        self.use_llm([ContentChunk("One. Two. Three."), Complete()], [ContentChunk("ok"), Complete()])
+        self.engine.process_input("count", {'source': 'WEB'})
+        self.assertTrue(wait_until(self.turn_done))
+        reply_id = self.last_reply_id()
+
+        self.engine.process_input("stop there", {
+            'source': 'WEB', 'edit': {'message_id': reply_id, 'heard_text': "One. Two."}})
+        self.assertTrue(wait_until(lambda: len(self.history) == 4))
+        self.assertEqual(self.history[1].content, "One. Two.")
+        self.assertTrue(self.history[1].interrupted)
+        # The edit is consumed, not passed on as input metadata
+        self.assertNotIn('edit', self.output.chunks[-1][1])
+
+    def test_invalid_edit_is_ignored(self):
+        self.use_llm([ContentChunk("Hello there."), Complete()], [ContentChunk("ok"), Complete()])
+        self.engine.process_input("hi", {'source': 'WEB'})
+        self.assertTrue(wait_until(self.turn_done))
+        reply_id = self.last_reply_id()
+
+        self.engine.process_input("hm", {
+            'source': 'WEB', 'edit': {'message_id': reply_id, 'heard_text': "Goodbye"}})
+        self.assertTrue(wait_until(lambda: len(self.history) == 4))
+        self.assertEqual(self.history[1].content, "Hello there.")
+        self.assertFalse(self.history[1].interrupted)
+
+    def test_cut_keeps_tool_calls_and_drops_later_text(self):
+        self.use_llm(
+            [ToolCallsRequested(tool_calls=[tool_call("t1")], pre_tool_content="Turning them off.")],
+            [ContentChunk("All done, they're off."), Complete()],
+            [ContentChunk("ok"), Complete()],
+        )
+        self.engine.process_input("lights off", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+        first_id = self.history[1].message_id
+
+        self.output.cancel_result = TurnEdit(first_id, "")  # Heard nothing at all
+        self.engine.cancel_turn("test")
+        self.engine.process_input("what happened?", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: self.history[-1].content == "ok"))
+
+        self.assertEqual([m.role for m in self.history],
+                         ["user", "assistant", "tool", "user", "assistant"])
+        self.assertEqual(self.history[1].tool_calls[0]['id'], "t1")
+        self.assertEqual(self.history[1].api_content(), INTERRUPTED_MARKER)
+        self.assertEqual(self.history[2].content, "lights done")
+
+    def test_cancel_trims_to_what_was_broadcast(self):
+        # The worker staged text that never reached outputs: it was still
+        # queued when the turn was cancelled.
+        self.use_llm([ContentChunk("ok"), Complete()])
+        record = TurnRecord(turn_id="t", metadata={}, broadcast={"m1": "Heard this"},
+                            message_ids=["u", "m1"], assistant_ids=["m1"], cancelled=True)
+        cut = choose_cut(record, [])
+        self.assertEqual((cut.message_id, cut.heard_text), ("m1", "Heard this"))
+
+        record.broadcast = {}
+        cut = choose_cut(record, [])
+        self.assertEqual((cut.message_id, cut.heard_text), ("m1", ""))
+
+    def test_sleep_settles_pending_edits_first(self):
+        self.use_llm([ContentChunk("Long story. Very long."), Complete()])
+        self.engine.process_input("story", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+        reply_id = self.last_reply_id()
+
+        seen = []
+        self.engine.memory_manager.save_conversation_log = lambda history: seen.append(
+            [m.content for m in history]) or None
+        self.engine.memory_manager.process_and_save = lambda history: None
+        self.engine._rebuild_fresh_context = lambda: self.engine.conversation_manager.clear_history()
+
+        self.output.cancel_result = TurnEdit(reply_id, "Long story. ")
+        self.engine.cancel_turn("test")
+        self.engine.sleep()
+        self.assertTrue(wait_until(lambda: seen))
+        self.assertEqual(seen[0], ["story", "Long story. "])
+
+
+class TestApplyCut(unittest.TestCase):
+
+    def make(self, *messages):
+        manager = ConversationManager(llm_interface=None)
+        manager.conversation_history = list(messages)
+        return manager
+
+    def test_cut_mid_message_drops_later_text_only(self):
+        user = HistoryMessage(role="user", content="go")
+        a1 = HistoryMessage(role="assistant", content="Okay, doing it.", tool_calls=[tool_call("t")])
+        tool = HistoryMessage(role="tool", content="done", tool_call_id="t")
+        a2 = HistoryMessage(role="assistant", content="Finished!")
+        manager = self.make(user, a1, tool, a2)
+        ids = [m.message_id for m in manager.conversation_history]
+
+        self.assertTrue(manager.apply_cut(ids, a1.message_id, "Okay, "))
+        self.assertEqual([m.role for m in manager.conversation_history], ["user", "assistant", "tool"])
+        self.assertEqual(a1.content, "Okay, ")
+        self.assertTrue(a1.interrupted)
+
+    def test_full_prefix_is_a_no_op(self):
+        a1 = HistoryMessage(role="assistant", content="All of it.")
+        manager = self.make(a1)
+        self.assertFalse(manager.apply_cut([a1.message_id], a1.message_id, "All of it."))
+        self.assertFalse(a1.interrupted)
+
+    def test_messages_outside_the_turn_are_untouched(self):
+        old = HistoryMessage(role="assistant", content="Earlier reply.")
+        a1 = HistoryMessage(role="assistant", content="Now this.")
+        manager = self.make(old, a1)
+        self.assertFalse(manager.apply_cut([a1.message_id], old.message_id, ""))
+        self.assertEqual(old.content, "Earlier reply.")
+
+
+class TestTTSHeardPrefix(unittest.TestCase):
+
+    def setUp(self):
+        from plugins.outputs.tts_plugin import TTSOutputPlugin
+        self.plugin = TTSOutputPlugin(engine=None)
+
+        class Manager:
+            last_completed = False
+            last_fraction = 0.0
+        self.plugin.tts_manager = Manager()
+
+    def heard(self, text, fraction=None, elapsed=0.0):
+        self.plugin.tts_manager.last_fraction = fraction
+        return self.plugin._heard_prefix(text, elapsed)
+
+    def test_snaps_back_to_last_full_sentence(self):
+        text = "First one. Second one. Third one."
+        self.assertEqual(self.heard(text, fraction=0.0), "")
+        self.assertEqual(self.heard(text, fraction=0.5), "First one. ")
+        self.assertEqual(self.heard(text, fraction=0.99), "First one. Second one. ")
+
+    def test_stage_directions_do_not_count_as_spoken(self):
+        text = "[a very long stage direction that is never spoken aloud] Hi. Bye."
+        # "Hi." and "Bye." are about half the spoken length each
+        self.assertEqual(self.heard(text, fraction=0.6), "[a very long stage direction that is never spoken aloud] Hi. ")
+
+    def test_uses_speaking_rate_when_fraction_unknown(self):
+        text = "Short. " + "x" * 200 + "."
+        self.assertEqual(self.heard(text, fraction=None, elapsed=1.0), "Short. ")
+
+    def test_completed_means_everything(self):
+        self.plugin.tts_manager.last_completed = True
+        self.assertEqual(self.heard("All. Of. It.", fraction=1.0), "All. Of. It.")
+
+    def test_on_cancel_reports_queued_item_as_unheard(self):
+        self.plugin._cancelled_turns.clear()
+        self.plugin.output_queue.put({'text': "Later.", 'metadata': {'turn_id': 'T', 'message_id': 'm2'}})
+        self.plugin.tts_manager.interrupt = lambda: None
+        result = self.plugin.on_cancel('T', {'turn_id': 'T'})
+        self.assertEqual(result, TurnEdit('m2', ""))
+        self.assertTrue(self.plugin.output_queue.empty())
+
+    def test_on_cancel_defers_while_speaking(self):
+        self.plugin.tts_manager.interrupt = lambda: None
+        self.plugin._speaking = ('T', 'm1')
+        self.assertIs(self.plugin.on_cancel('T', {'turn_id': 'T'}), EDIT_DEFERRED)
+        self.assertEqual(self.plugin._report_owed, 'T')
 
 
 if __name__ == '__main__':

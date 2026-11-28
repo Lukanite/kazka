@@ -40,9 +40,17 @@ class WebInputPlugin(InputPlugin):
         self.web_server.stop()
         print("🛑 Web input plugin stopped")
 
-    def _on_text_received(self, text: str, images: list = None):
-        """Called by the WebServer when a client sends a text_input message."""
-        self.emit_input(text, {"source": "WEB"}, images=images)
+    def _on_text_received(self, text: str, images: list = None, edit: dict = None):
+        """
+        Called by the WebServer when a client sends a text_input message.
+
+        edit, if given, marks where the user stopped reading the previous
+        reply; the engine rewrites that reply to match before this input runs.
+        """
+        metadata = {"source": "WEB"}
+        if edit:
+            metadata["edit"] = edit
+        self.emit_input(text, metadata, images=images)
 
     def _on_edit_last(self, text: str, images: list = None):
         """Called by the WebServer when a client edits their last message."""

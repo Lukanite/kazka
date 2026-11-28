@@ -456,6 +456,34 @@ broadcasts while the model is generating.
   `message_id`, which matches the `HistoryMessage.message_id` that the text
   ends up in.
 
+#### Edits: remembering what the user actually got
+
+A reply can be generated far faster than it's spoken, so a cancelled turn is
+rewritten to end where the user stopped perceiving it:
+
+- `on_cancel()` returns where the user got to through that output:
+  - `None`: they got everything this output was given;
+  - `TurnEdit(message_id, heard_text)`: they got as far as `heard_text`, which
+    is a prefix of that message;
+  - `EDIT_DEFERRED`: not known yet. Call `engine.report_turn_edit()` once it
+    is. TTS does this when playback stops.
+- The engine applies one cut before the next request that reads or changes
+  history (usually the next input, which waits up to 2 s for deferred
+  reports):
+  - a cut the user marked in the web UI wins;
+  - otherwise the earliest cut wins. What was broadcast always counts as a
+    candidate.
+- The cut message keeps only `heard_text` and is marked `interrupted`. Later
+  assistant text in the turn is dropped, but tool calls and results stay,
+  because the tools really ran. The model sees interrupted messages ending in
+  `[interrupted by the user]`, which the system prompt explains.
+- TTS reports the raw text through the last sentence it fully spoke. It works
+  this out from the fraction of audio played (remote TTS) or from a typical
+  speaking rate (Piper).
+- In the web UI, click a word in the latest reply to mark where you stopped
+  reading. The mark is sent with your next message, and Kazka remembers the
+  reply as ending there.
+
 ## Voice Plugin States
 
 ```

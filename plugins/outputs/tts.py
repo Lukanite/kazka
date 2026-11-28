@@ -311,6 +311,9 @@ class OpenAICompatibleTTS:
             output_device_id: Audio output device ID
             target_sample_rate: Target sample rate for playback
             should_stop: Polled during playback; True stops it early
+
+        Returns:
+            Fraction of the audio played (1.0 unless stopped early)
         """
         try:
             # Resample if necessary
@@ -334,14 +337,18 @@ class OpenAICompatibleTTS:
             )
             if should_stop is None:
                 sd.wait()  # Wait for playback to complete
-            else:
-                # Poll instead of sd.wait() so playback can be cut short
-                stream = sd.get_stream()
-                while stream.active:
-                    if should_stop():
-                        sd.stop()
-                        break
-                    time.sleep(0.02)
+                return 1.0
+
+            # Poll instead of sd.wait() so playback can be cut short
+            duration = len(audio_stereo) / target_sample_rate
+            started = time.monotonic()
+            stream = sd.get_stream()
+            while stream.active:
+                if should_stop():
+                    sd.stop()
+                    return min(1.0, (time.monotonic() - started) / duration) if duration else 1.0
+                time.sleep(0.02)
+            return 1.0
 
         except Exception as e:
             print(f"   ❌ TTS playback error: {e}")
@@ -392,15 +399,19 @@ class OpenAICompatibleTTS:
             output_device_id: Audio output device ID
             target_sample_rate: Target sample rate for playback
             should_stop: Polled during playback; True stops it early
+
+        Returns:
+            Fraction of the audio played, or None if speaking failed
         """
         try:
             audio_data, sample_rate = self.synthesize(text)
             if should_stop and should_stop():
-                return  # Interrupted while synthesizing
-            self.play_audio_data(audio_data, sample_rate, output_device_id, target_sample_rate,
-                                 should_stop)
+                return 0.0  # Interrupted while synthesizing
+            return self.play_audio_data(audio_data, sample_rate, output_device_id,
+                                        target_sample_rate, should_stop)
         except Exception as e:
             print(f"   ❌ TTS Error: {e}")
+            return None
 
 
 class TTSManager:
@@ -424,6 +435,10 @@ class TTSManager:
         self.remote_tts = None
         # Bumped by interrupt(); a speak() call stops once it changes
         self._generation = 0
+        # Outcome of the last speak(): whether it played to the end, and if
+        # not, the fraction played (None when the engine can't tell, e.g. Piper)
+        self.last_completed = True
+        self.last_fraction: Optional[float] = 1.0
 
         # Initialize local TTS if enabled
         if config.tts.enabled:
@@ -451,7 +466,8 @@ class TTSManager:
         """
         Speak text using TTS with intelligent fallback.
 
-        Returns early if interrupt() is called while speaking.
+        Returns early if interrupt() is called while speaking; last_completed
+        and last_fraction then say how far it got.
 
         Args:
             text: Text to speak
@@ -461,10 +477,14 @@ class TTSManager:
         def should_stop() -> bool:
             return self._generation != generation
 
+        def finish(fraction: Optional[float]):
+            self.last_completed = not should_stop()
+            self.last_fraction = 1.0 if self.last_completed else fraction
+
         # Try remote TTS first if available
         if self.remote_tts:
             try:
-                self.remote_tts.speak(text, self.output_device_id, should_stop=should_stop)
+                finish(self.remote_tts.speak(text, self.output_device_id, should_stop=should_stop))
                 return
             except Exception as e:
                 # Fallback to local TTS if remote fails
@@ -475,6 +495,7 @@ class TTSManager:
                     return
 
         if should_stop():
+            finish(0.0)
             return
 
         # Use local TTS (either as primary or fallback)
@@ -483,5 +504,7 @@ class TTSManager:
                 self.local_tts.speak(text, self.output_device_id, should_stop=should_stop)
             except Exception as e:
                 print(f"   ❌ Local TTS failed: {e}")
+            finish(None)  # Piper streams, so the played fraction is unknown
         else:
             print("   ⚠️  No TTS available - both remote and local TTS are disabled")
+            finish(None)
