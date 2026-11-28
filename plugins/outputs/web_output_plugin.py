@@ -96,6 +96,14 @@ class WebOutputPlugin(OutputPlugin):
         """Broadcast everything — the web UI is an observer of the whole session."""
         return True
 
+    def on_cancel(self, turn_id: str, metadata: Dict[str, Any]):
+        """Tell clients to close the open bubble and mark it interrupted."""
+        super().on_cancel(turn_id, metadata)
+        self._server.broadcast({
+            "type": "cancelled",
+            "turn_id": turn_id,
+        })
+
     # ------------------------------------------------------------------
     # Tool call rendering
     # ------------------------------------------------------------------

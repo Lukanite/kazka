@@ -165,6 +165,12 @@ body.sleeping #new-session {
   background: #1e1e1e;
   border: 1px solid #2a2a2a;
 }
+.msg.assistant.interrupted .body::after {
+  content: ' ⏹ interrupted';
+  color: #666;
+  font-size: 0.75rem;
+  font-style: italic;
+}
 .msg.assistant .label {
   font-size: 0.7rem;
   color: #666;

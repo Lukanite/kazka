@@ -8,6 +8,7 @@ Provides the foundation for all input/output plugins with:
 """
 
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import Dict, Any, Optional
 from queue import Queue, Empty
 import threading
@@ -182,6 +183,25 @@ class OutputPlugin(ABC):
             self._chunk_buffer = ""
             self._metadata_buffer = {}
 
+    def on_cancel(self, turn_id: str, metadata: Dict[str, Any]):
+        """
+        Stop presenting a cancelled turn.
+
+        Called on the engine thread, only if should_handle(metadata) is true
+        for the turn. No further chunks of that turn will arrive, so close
+        anything left open (e.g. release the console lock, stop speaking).
+        It may also arrive for a turn that already finished generating but
+        is still being presented.
+
+        Default: discard buffered chunks. Overrides should call super().
+
+        Args:
+            turn_id: ID of the cancelled turn (also in metadata['turn_id'])
+            metadata: The turn's metadata
+        """
+        self._chunk_buffer = ""
+        self._metadata_buffer = {}
+
     def tool_call(self, event, metadata: Dict[str, Any]):
         """
         Handle a tool-call notification (LLM is about to execute a tool).
@@ -274,6 +294,9 @@ class QueuedOutputPlugin(OutputPlugin):
         self.worker_thread: Optional[threading.Thread] = None
         self.running = False
 
+        # Recently cancelled turn IDs; queued output for them is skipped
+        self._cancelled_turns: deque = deque(maxlen=32)
+
     def start(self):
         """
         Start the plugin and worker thread.
@@ -335,6 +358,9 @@ class QueuedOutputPlugin(OutputPlugin):
                 if item is None:  # Poison pill for shutdown
                     break
 
+                if item['metadata'].get('turn_id') in self._cancelled_turns:
+                    continue  # Dequeued just before its turn was cancelled
+
                 # Process output (can block as long as needed)
                 self._process_output(item['text'], item['metadata'])
 
@@ -346,6 +372,40 @@ class QueuedOutputPlugin(OutputPlugin):
                 print(f"❌ {self.name} worker error: {e}")
                 import traceback
                 traceback.print_exc()
+
+    def on_cancel(self, turn_id: str, metadata: Dict[str, Any]):
+        """
+        Drop the cancelled turn's queued output and interrupt the current item.
+
+        Subclasses override interrupt_current() to cut off blocking work
+        (e.g. audio playback) rather than this method.
+        """
+        super().on_cancel(turn_id, metadata)
+        self._cancelled_turns.append(turn_id)
+
+        # Output is only queued from the engine thread (which is running this),
+        # so nothing new arrives while the queue is being filtered.
+        kept = []
+        while True:
+            try:
+                item = self.output_queue.get_nowait()
+            except Empty:
+                break
+            if item is None or item['metadata'].get('turn_id') != turn_id:
+                kept.append(item)
+        for item in kept:
+            self.output_queue.put(item)
+
+        self.interrupt_current()
+
+    def interrupt_current(self):
+        """
+        Cut short the item _process_output() is working on, if possible.
+
+        Called from the engine thread while the worker may be blocked in
+        _process_output(); must be thread-safe. Default: no-op.
+        """
+        pass
 
     @abstractmethod
     def _process_output(self, text: str, metadata: Dict[str, Any]):
@@ -456,7 +516,8 @@ class ServicePlugin(ABC):
 
     def on_interaction_end(self):
         """
-        Called on the engine thread after a user interaction is fully processed.
+        Called on the engine thread after a turn ends (finished, failed or
+        cancelled) and its messages are committed to history.
 
         Override to resume idle tracking. Default: no-op.
         """

@@ -1,0 +1,387 @@
+"""
+Tests for turn execution off the engine thread and turn cancellation.
+
+Uses a scripted fake LLM so no server is needed. Each LLM call follows a
+script step: a list of events, where the sentinel BLOCK makes the stream
+wait (like an LLM between tokens) until the test releases it.
+"""
+
+import os
+import sys
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+from core.config import config
+from core.engine import AssistantEngine
+from core.llm_interface import (
+    ContentChunk, Complete, HistoryMessage, ToolCallsRequested,
+)
+from core.plugin_base import OutputPlugin, QueuedOutputPlugin, ServicePlugin
+from core.tool_manager import ToolCallResult
+from core.turn import TurnState, TOOL_NOT_RUN_RESULT, TOOL_ABANDONED_RESULT
+
+BLOCK = object()
+
+
+def wait_until(predicate, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+class FakeLLM:
+    """Replays one script step per query() call."""
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.calls = 0
+        self.release = threading.Event()
+        self.closed = threading.Event()
+        self.system_prompt = ""
+
+    def query(self, user_message=None, conversation_history=None, tools=None, streaming=False):
+        self.calls += 1
+        step = self.steps.pop(0) if self.steps else [Complete()]
+        try:
+            for item in step:
+                if item is BLOCK:
+                    self.release.wait(timeout=10)
+                    continue
+                yield item
+        finally:
+            self.closed.set()
+
+
+class FakeToolManager:
+    def __init__(self, block: threading.Event = None):
+        self.block = block
+        self.started = threading.Event()
+        self.executed = []
+
+    def get_openai_tools(self):
+        return []
+
+    def get_tool_pre_tool_speak(self, name):
+        return True
+
+    def execute_tool(self, name, args):
+        self.started.set()
+        if self.block is not None:
+            self.block.wait(timeout=10)
+        self.executed.append(name)
+        return ToolCallResult(success=True, response=f"{name} done", tool_name=name)
+
+
+class RecordingOutput(OutputPlugin):
+    def __init__(self, engine):
+        super().__init__(engine, "recorder")
+        self.chunks = []
+        self.cancels = []
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def output(self, text, metadata):
+        self.chunks.append((text, dict(metadata)))
+
+    def output_chunk(self, text, metadata, is_final=False):
+        self.chunks.append((text, dict(metadata)))
+
+    def on_cancel(self, turn_id, metadata):
+        super().on_cancel(turn_id, metadata)
+        self.cancels.append(turn_id)
+
+
+class RecordingService(ServicePlugin):
+    def __init__(self, engine):
+        super().__init__(engine, "recorder_service")
+        self.events = []
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def on_interaction_start(self, text, metadata, images=None):
+        self.events.append(("start", text))
+
+    def on_interaction_end(self):
+        self.events.append(("end",))
+
+
+def tool_call(call_id, name="lights"):
+    return {'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': '{}'}}
+
+
+class EngineTurnTestCase(unittest.TestCase):
+
+    def setUp(self):
+        self._saved_streaming = config.network.enable_streaming
+        config.network.enable_streaming = True
+
+        self.engine = AssistantEngine()
+        self.output = RecordingOutput(self.engine)
+        self.service = RecordingService(self.engine)
+        self.engine.register_output("recorder", self.output)
+        self.engine.register_service("recorder_service", self.service)
+        self.engine.tool_manager = FakeToolManager()
+
+        self.engine_thread = threading.Thread(target=self.engine.run, daemon=True)
+        self.engine.engine_thread = self.engine_thread
+        self.engine_thread.start()
+        self.assertTrue(wait_until(lambda: self.engine.running))
+
+    def tearDown(self):
+        llm = self.engine.conversation_manager.llm_interface
+        if isinstance(llm, FakeLLM):
+            llm.release.set()
+        if self.engine.running:
+            self.engine.shutdown(save_memories=False)
+        self.engine_thread.join(timeout=5)
+        config.network.enable_streaming = self._saved_streaming
+
+    def use_llm(self, *steps) -> FakeLLM:
+        llm = FakeLLM(steps)
+        self.engine.conversation_manager.llm_interface = llm
+        return llm
+
+    @property
+    def history(self):
+        return self.engine.conversation_manager.conversation_history
+
+    def turn_done(self):
+        return self.engine._turn is None and ("end",) in self.service.events
+
+    # ------------------------------------------------------------------
+
+    def test_streaming_turn_commits_history_with_message_ids(self):
+        self.use_llm([ContentChunk("Hello "), ContentChunk("there"), Complete()])
+
+        self.engine.process_input("hi", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+
+        self.assertEqual([m.role for m in self.history], ["user", "assistant"])
+        self.assertEqual(self.history[0].content, "hi")
+        reply = self.history[1]
+        self.assertEqual(reply.content, "Hello there")
+        self.assertFalse(reply.interrupted)
+
+        content_chunks = [(t, m) for t, m in self.output.chunks if t]
+        self.assertEqual([t for t, _ in content_chunks], ["Hello ", "there"])
+        for _, meta in content_chunks:
+            self.assertEqual(meta['message_id'], reply.message_id)
+            self.assertIn('turn_id', meta)
+        self.assertEqual(self.service.events, [("start", "hi"), ("end",)])
+
+    def test_non_streaming_turn_with_tool(self):
+        config.network.enable_streaming = False
+        self.use_llm(
+            [ToolCallsRequested(tool_calls=[tool_call("t1")], pre_tool_content="On it.")],
+            [ContentChunk("All off.", is_final=True), Complete()],
+        )
+
+        self.engine.process_input("lights off", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+
+        self.assertEqual([m.role for m in self.history], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(self.history[3].content, "All off.")
+        texts = [t for t, _ in self.output.chunks]
+        self.assertEqual(texts, ["On it.", "All off."])
+        self.assertEqual(self.output.chunks[1][1]['message_id'], self.history[3].message_id)
+
+    def test_engine_stays_responsive_during_turn(self):
+        self.use_llm([ContentChunk("thinking..."), BLOCK, Complete()])
+        self.engine.register_endpoint("probe", "ping", lambda data: "pong")
+
+        self.engine.process_input("hi", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: self.engine._turn is not None))
+
+        started = time.time()
+        self.assertEqual(self.engine.endpoint_call("probe", "ping", {}, timeout=2.0), "pong")
+        self.assertLess(time.time() - started, 1.0)
+        self.assertIsNotNone(self.engine._turn)  # Turn still running
+
+    def test_cancel_mid_stream_keeps_partial_text(self):
+        llm = self.use_llm([ContentChunk("Sure, I'll turn"), BLOCK, ContentChunk(" it off"), Complete()])
+
+        self.engine.process_input("lights off", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: any(t for t, _ in self.output.chunks)))
+
+        self.engine.cancel_turn("test")
+        self.assertTrue(wait_until(self.turn_done))
+
+        self.assertEqual([m.role for m in self.history], ["user", "assistant"])
+        self.assertEqual(self.history[1].content, "Sure, I'll turn")
+        self.assertTrue(self.history[1].interrupted)
+        self.assertEqual(len(self.output.cancels), 1)
+
+        # The abandoned worker wakes up later; nothing it produces gets out.
+        chunks_before = list(self.output.chunks)
+        llm.release.set()
+        self.assertTrue(llm.closed.wait(timeout=3))
+        time.sleep(0.1)
+        self.assertEqual(self.output.chunks, chunks_before)
+        self.assertEqual(len(self.history), 2)
+
+    def test_cancel_waits_for_running_tool(self):
+        tool_block = threading.Event()
+        tools = FakeToolManager(block=tool_block)
+        self.engine.tool_manager = tools
+        llm = self.use_llm(
+            [ToolCallsRequested(tool_calls=[tool_call("t1")], pre_tool_content="On it.")],
+            [ContentChunk("Done!"), Complete()],
+        )
+
+        self.engine.process_input("lights off", {'source': 'TEXT'})
+        self.assertTrue(tools.started.wait(timeout=3))
+
+        self.engine.cancel_turn("test")
+        time.sleep(0.2)
+        self.assertIsNotNone(self.engine._turn, "turn must wait for the running tool")
+        self.assertEqual(len(self.output.cancels), 1)
+
+        tool_block.set()
+        self.assertTrue(wait_until(self.turn_done))
+
+        self.assertEqual([m.role for m in self.history], ["user", "assistant", "tool"])
+        self.assertEqual(self.history[1].tool_calls[0]['id'], "t1")
+        self.assertEqual(self.history[2].content, "lights done")  # Real result, not a placeholder
+        self.assertEqual(llm.calls, 1, "no continuation after cancel")
+
+    def test_input_during_turn_waits_for_it(self):
+        llm = self.use_llm(
+            [ContentChunk("first"), BLOCK, Complete()],
+            [ContentChunk("second"), Complete()],
+        )
+
+        self.engine.process_input("one", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: self.engine._turn is not None))
+        self.engine.process_input("two", {'source': 'TEXT'})
+        time.sleep(0.2)
+        self.assertEqual(llm.calls, 1, "second input must wait for the first turn")
+
+        llm.release.set()
+        self.assertTrue(wait_until(lambda: len(self.history) == 4))
+        self.assertEqual([m.content for m in self.history], ["one", "first", "two", "second"])
+
+    def test_reset_cancels_turn_and_runs_before_queued_input(self):
+        self.engine._rebuild_fresh_context = lambda: self.engine.conversation_manager.clear_history()
+        llm = self.use_llm(
+            [ContentChunk("first"), BLOCK, Complete()],
+            [ContentChunk("second"), Complete()],
+        )
+
+        self.engine.process_input("one", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: self.engine._turn is not None))
+        self.engine.process_input("two", {'source': 'TEXT'})
+        self.engine.reset_conversation()
+
+        self.assertTrue(wait_until(lambda: [m.content for m in self.history] == ["two", "second"]))
+        self.assertEqual(len(self.output.cancels), 1)
+
+    def test_cancel_without_active_turn_still_stops_outputs(self):
+        self.use_llm([ContentChunk("done"), Complete()])
+        self.engine.process_input("hi", {'source': 'TEXT'})
+        self.assertTrue(wait_until(self.turn_done))
+        turn_id = self.output.chunks[0][1]['turn_id']
+
+        self.engine.cancel_turn("test")
+        self.assertTrue(wait_until(lambda: self.output.cancels == [turn_id]))
+        self.assertEqual(len(self.history), 2)  # History untouched
+
+    def test_shutdown_during_blocked_turn_exits_promptly(self):
+        self.use_llm([ContentChunk("..."), BLOCK, Complete()])
+        self.engine.process_input("hi", {'source': 'TEXT'})
+        self.assertTrue(wait_until(lambda: self.engine._turn is not None))
+
+        self.engine.shutdown(save_memories=False)
+        self.engine_thread.join(timeout=3)
+        self.assertFalse(self.engine_thread.is_alive())
+        self.assertEqual([m.role for m in self.history], ["user", "assistant"])
+
+
+class TestTurnState(unittest.TestCase):
+
+    def test_unanswered_tool_calls_get_placeholder_results(self):
+        state = TurnState("t", [], HistoryMessage(role="user", content="go"))
+        state.complete_tool_calls("m1", "", [tool_call("a"), tool_call("b")])
+        self.assertTrue(state.begin_tool("a"))
+        self.assertTrue(state.end_tool(HistoryMessage(role="tool", content="ok", tool_call_id="a")))
+
+        self.assertTrue(state.request_cancel())
+        self.assertFalse(state.begin_tool("b"))
+
+        messages = state.seal()
+        self.assertEqual([(m.role, m.tool_call_id) for m in messages],
+                         [("user", None), ("assistant", None), ("tool", "a"), ("tool", "b")])
+        self.assertEqual(messages[3].content, TOOL_NOT_RUN_RESULT)
+
+    def test_abandoned_tool_is_marked_uncertain(self):
+        state = TurnState("t", [])
+        state.complete_tool_calls("m1", "", [tool_call("a")])
+        self.assertTrue(state.begin_tool("a"))
+        self.assertFalse(state.request_cancel())  # Tool still running
+
+        messages = state.seal()  # Grace period ran out
+        self.assertEqual(messages[-1].content, TOOL_ABANDONED_RESULT)
+        # The tool's late result is ignored
+        self.assertFalse(state.end_tool(HistoryMessage(role="tool", content="ok", tool_call_id="a")))
+        self.assertEqual(state.seal(), [])
+
+    def test_context_includes_base_and_staged(self):
+        base = [HistoryMessage(role="user", content="old")]
+        state = TurnState("t", base, HistoryMessage(role="user", content="new"))
+        base.append(HistoryMessage(role="assistant", content="not in snapshot"))
+        self.assertEqual([m.content for m in state.context()], ["old", "new"])
+
+
+class TestQueuedOutputCancel(unittest.TestCase):
+
+    def test_cancel_drops_queued_items_for_that_turn_only(self):
+        processed = []
+        gate = threading.Event()
+
+        class SlowOutput(QueuedOutputPlugin):
+            interrupted = 0
+
+            def start_internal(self):
+                pass
+
+            def _process_output(self, text, metadata):
+                gate.wait(timeout=5)
+                processed.append(text)
+
+            def interrupt_current(self):
+                SlowOutput.interrupted += 1
+
+        plugin = SlowOutput(engine=None, name="slow")
+        plugin.start()
+        try:
+            plugin.output("busy", {'turn_id': 'a'})
+            time.sleep(0.1)  # Worker is now blocked on "busy"
+            plugin.output("a2", {'turn_id': 'a'})
+            plugin.output("b1", {'turn_id': 'b'})
+            plugin.output("a3", {'turn_id': 'a'})
+
+            plugin.on_cancel('a', {'turn_id': 'a'})
+            self.assertEqual(SlowOutput.interrupted, 1)
+
+            gate.set()
+            self.assertTrue(wait_until(lambda: processed == ["busy", "b1"]))
+        finally:
+            gate.set()
+            plugin.stop()
+
+
+if __name__ == '__main__':
+    unittest.main()

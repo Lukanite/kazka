@@ -554,6 +554,13 @@ function connect() {
       lastUserEl = userMsgs.length ? userMsgs[userMsgs.length - 1] : null;
       if (lastUserEl) lastUserEl.classList.add('editable');
 
+    } else if (msg.type === 'cancelled') {
+      // The turn was cut off: close the open bubble without waiting for is_final
+      if (currentMsg) { currentMsg.classList.add('interrupted'); }
+      currentMsg = null;
+      thinkingText = '';
+      if (thinkingEl) { thinkingEl.remove(); thinkingEl = null; }
+
     } else if (msg.type === 'tool_call') {
       appendToolCall(msg);
 

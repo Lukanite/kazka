@@ -7,7 +7,7 @@ enabling thread-safe operation without locks.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Dict, Callable
+from typing import Any, ClassVar, List, Optional, Dict, Callable
 from queue import Queue
 import time
 import uuid
@@ -21,7 +21,18 @@ class EngineRequest(ABC):
     Each request is a unit of work for the engine to process.
     Requests are submitted to the engine's queue and executed sequentially
     on the engine thread.
+
+    While a turn is running (see core/turn.py), requests that read or change
+    the conversation wait for it to end:
+    - waits_for_turn: held back until no turn is active, then run in order
+    - cancels_turn: also cancels the active turn, and runs ahead of other
+      held-back requests once it ends
+    Everything else (endpoints, broadcasts, turn events, cancellation) runs
+    immediately, which is what keeps the engine responsive mid-turn.
     """
+    waits_for_turn: ClassVar[bool] = False
+    cancels_turn: ClassVar[bool] = False
+
     request_id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
     timestamp: float = field(default_factory=time.time)
 
@@ -57,13 +68,15 @@ class ProcessInputRequest(EngineRequest):
     3. Stream response fragments to output plugins
     4. Log conversation to memory
     """
+    waits_for_turn: ClassVar[bool] = True
+
     text: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
     images: List[Dict[str, Any]] = field(default_factory=list)
 
     def execute(self, engine: 'AssistantEngine') -> None:
-        """Process user input through LLM pipeline."""
-        engine._process_input_internal(self.text, self.metadata, self.images)
+        """Start a turn for this input (runs on a turn worker)."""
+        engine._start_turn(self.text, self.metadata, self.images)
         return None  # No return value for input processing
 
 
@@ -111,8 +124,8 @@ class BroadcastOutputRequest(EngineRequest):
     """
     Request to send output to all output plugins.
 
-    Used internally by _process_input_internal() to stream LLM response
-    fragments to output plugins (TTS, console, etc.).
+    Lets any thread send text straight to output plugins (TTS, console,
+    etc.). LLM responses arrive through TurnEventRequest instead.
     """
     text: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -134,6 +147,9 @@ class ShutdownRequest(EngineRequest):
     3. Save memories (if requested)
     4. Exit engine loop
     """
+    waits_for_turn: ClassVar[bool] = True
+    cancels_turn: ClassVar[bool] = True
+
     save_memories: bool = True
 
     def execute(self, engine: 'AssistantEngine') -> None:
@@ -152,6 +168,8 @@ class SleepRequest(EngineRequest):
     2. Clear conversation history
     3. Rebuild system prompt with fresh memories
     """
+    waits_for_turn: ClassVar[bool] = True
+    cancels_turn: ClassVar[bool] = True
 
     def execute(self, engine: 'AssistantEngine') -> None:
         """Perform sleep cycle."""
@@ -171,6 +189,8 @@ class ResetRequest(EngineRequest):
     Unlike SleepRequest, this does NOT save a conversation log or form
     new memories — the current session is thrown away.
     """
+    waits_for_turn: ClassVar[bool] = True
+    cancels_turn: ClassVar[bool] = True
 
     def execute(self, engine: 'AssistantEngine') -> None:
         """Perform conversation reset."""
@@ -187,6 +207,8 @@ class UndoTurnRequest(EngineRequest):
     from conversation history, and removes the corresponding entry from
     the memory manager's conversation log.
     """
+    waits_for_turn: ClassVar[bool] = True
+    cancels_turn: ClassVar[bool] = True
 
     def execute(self, engine: 'AssistantEngine') -> None:
         """Undo the last conversation turn."""
@@ -201,8 +223,10 @@ class WakeRequest(EngineRequest):
 
     Injects a tool message into conversation and queries the LLM,
     allowing the assistant to re-engage in conversation after a scheduled delay.
-    Runs on the engine thread to avoid race conditions with active conversations.
+    Waits for any active turn to finish, so wakes never interleave with a reply.
     """
+    waits_for_turn: ClassVar[bool] = True
+
     timer_id: str = ""
     delay_description: str = ""
     reason: str = ""
@@ -210,4 +234,47 @@ class WakeRequest(EngineRequest):
     def execute(self, engine: 'AssistantEngine') -> None:
         """Handle wake-up on the engine thread."""
         engine._wake_internal(self.timer_id, self.delay_description, self.reason)
+        return None
+
+
+@dataclass
+class CancelTurnRequest(EngineRequest):
+    """
+    Request to cancel the active turn (e.g. barge-in, a stop key).
+
+    Stops the turn worker, tells output plugins to stop presenting it, and
+    commits whatever the turn produced so far. With no turn active, outputs
+    are still told to stop presenting the last turn (TTS may still be
+    speaking a reply that finished generating long ago).
+    """
+    reason: str = ""
+
+    def execute(self, engine: 'AssistantEngine') -> None:
+        engine._cancel_turn_internal(self.reason)
+        return None
+
+
+@dataclass
+class TurnEventRequest(EngineRequest):
+    """A ResponseEvent from a turn worker, to broadcast on the engine thread."""
+    turn_id: str = ""
+    event: Any = None
+
+    def execute(self, engine: 'AssistantEngine') -> None:
+        engine._handle_turn_event(self.turn_id, self.event)
+        return None
+
+
+@dataclass
+class TurnFinishedRequest(EngineRequest):
+    """
+    A turn worker has exited, or a cancelled turn's grace period ran out.
+
+    Seals the turn and commits its messages. Ignored if the turn has
+    already been committed (e.g. a worker abandoned on cancel exits later).
+    """
+    turn_id: str = ""
+
+    def execute(self, engine: 'AssistantEngine') -> None:
+        engine._finish_turn(self.turn_id)
         return None

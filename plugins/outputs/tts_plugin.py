@@ -91,6 +91,11 @@ class TTSOutputPlugin(QueuedOutputPlugin):
             if self.engine.has_endpoint("led", "set_state"):
                 self.engine.endpoint_send("led", "set_state", {'state': 'WAITING'})
 
+    def interrupt_current(self):
+        """Stop the sentence being spoken right now (queued ones are dropped by the base class)."""
+        if self.tts_manager is not None:
+            self.tts_manager.interrupt()
+
     def should_handle(self, metadata: Dict[str, Any]) -> bool:
         """
         Determine if this output should be spoken.

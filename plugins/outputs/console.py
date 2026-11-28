@@ -109,6 +109,22 @@ class ConsoleOutputPlugin(QueuedOutputPlugin):
             self.unlock_console()
             # Don't call parent's output() - we already printed everything
 
+    def on_cancel(self, turn_id: str, metadata: Dict[str, Any]):
+        """
+        Close a line that was mid-stream and release the console lock.
+
+        A streamed reply holds the lock until its is_final chunk, which a
+        cancelled turn never sends.
+        """
+        if self._in_thinking:
+            self.print("\"", lock=False)
+            self._in_thinking = False
+            self.unlock_console()
+        elif self._chunk_buffer:
+            self.print("\" ⏹️ [interrupted]", lock=False)
+            self.unlock_console()
+        super().on_cancel(turn_id, metadata)
+
     def should_handle(self, metadata: Dict[str, Any]) -> bool:
         """
         Console handles all output.
