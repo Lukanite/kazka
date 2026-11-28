@@ -118,16 +118,13 @@ class WebServer:
                         else:
                             edit = None
                         if text or images:
-                            if edit:
-                                # Show the cut in other clients' copies of the reply
-                                self.broadcast({"type": "marked", **edit})
+                            # The engine confirms the mark via record_mark()
+                            # once it rewrites the reply.
                             # Record user message in history for catch-up
                             user_msg = {"type": "user_input", "text": text}
                             if images:
                                 user_msg["images"] = images
                             with self._history_lock:
-                                if edit:
-                                    self._history.append({"type": "marked", **edit})
                                 self._history.append(user_msg)
                             if self._input_callback:
                                 self._input_callback(text, images or None, edit)
@@ -250,6 +247,26 @@ class WebServer:
         msg = {"type": "wake", "delay_description": delay_description, "reason": reason}
         with self._history_lock:
             self._history.append(msg)
+        self.broadcast(msg)
+
+    def record_mark(self, message_id: str, heard_text: str):
+        """
+        Show that a reply now ends at heard_text in the assistant's memory
+        (a TTS cut, or a mark a user sent), in every client and on replay.
+        """
+        msg = {"type": "marked", "message_id": message_id, "heard_text": heard_text}
+        with self._history_lock:
+            # Insert after the reply's chunks so replay finds its bubble
+            index = len(self._history)
+            for i in range(len(self._history) - 1, -1, -1):
+                if self._history[i].get("message_id") == message_id:
+                    index = i + 1
+                    break
+            if len(self._history) == self._history.maxlen:
+                # A full deque can't grow; drop the oldest entry first
+                self._history.popleft()
+                index = max(index - 1, 0)
+            self._history.insert(index, msg)
         self.broadcast(msg)
 
     def undo_last_exchange(self):

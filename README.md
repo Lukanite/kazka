@@ -445,8 +445,14 @@ broadcasts while the model is generating.
   lets a running tool finish (for up to 10 s), and keeps what was generated:
   partial text is stored as an assistant message with `interrupted=True`. If
   nothing is generating, outputs are still told to stop presenting the last
-  turn, so TTS that's still speaking goes quiet. The text plugin binds this to
-  `c`.
+  turn, so TTS that's still speaking goes quiet. These trigger it:
+  - **Voice barge-in:** saying the wake word (once verified), a button press,
+    or starting push-to-talk while Kazka is talking. Turn this off with
+    `[wake_word] barge_in = false`. Ordinary speech without the wake word
+    doesn't interrupt, because without echo cancellation Kazka's own voice
+    would set it off.
+  - **The web UI's ■ Stop button.**
+  - **The `c` key** in the text plugin.
 - **Output plugins get `on_cancel(turn_id, metadata)`** for turns they
   handled. Close anything left open, because no `is_final` chunk will
   follow. `QueuedOutputPlugin` already drops the turn's queued items; override
@@ -480,6 +486,9 @@ rewritten to end where the user stopped perceiving it:
 - TTS reports the raw text through the last sentence it fully spoke. It works
   this out from the fraction of audio played (remote TTS) or from a typical
   speaking rate (Piper).
+- Outputs get `on_turn_edited(turn_id, message_id, heard_text)` once a cut is
+  applied. The web UI uses it to dim what Kazka believes you didn't hear or
+  read, including cuts reported by TTS.
 - In the web UI, click a word in the latest reply to mark where you stopped
   reading. The mark is sent with your next message, and Kazka remembers the
   reply as ending there.

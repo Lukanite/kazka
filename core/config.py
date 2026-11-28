@@ -171,6 +171,7 @@ class WakeWordConfig:
     # Phonetic verification settings
     phonetic_aliases: list = None  # Known misheard variants of the wake word
     max_levenshtein_distance: int = 1  # Max edit distance for fuzzy phonetic matching
+    barge_in: bool = True  # Starting to listen (wake word, button, PTT) cancels the reply in progress
 
     def __post_init__(self):
         """Initialize default values for mutable fields."""
@@ -518,6 +519,7 @@ class Config:
         lines.append(f'vocab_prompt = {v(ww.vocab_prompt)}')
         lines.append(f'phonetic_aliases = {v(ww.phonetic_aliases)}')
         lines.append(f'max_levenshtein_distance = {v(ww.max_levenshtein_distance)}')
+        lines.append(f'barge_in = {v(ww.barge_in)}')
 
         lines.append("\n[tts]")
         lines.append(f'binary_path = {v(t.binary_path)}')

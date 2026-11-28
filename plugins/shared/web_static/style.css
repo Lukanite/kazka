@@ -30,7 +30,7 @@ header {
   0%, 100% { opacity: 1; } 50% { opacity: 0.4; }
 }
 #status-text { font-size: 0.8rem; color: #888; }
-#new-session, #undo {
+#stop, #new-session, #undo {
   background: #2a2a2a;
   color: #aaa;
   border: 1px solid #3a3a3a;
@@ -45,9 +45,9 @@ header {
 }
 /* First button of the header cluster absorbs the free space, pushing the
    whole group to the right. */
-#undo { margin-left: auto; }
-#new-session:hover, #undo:hover { background: #3a3a3a; color: #ddd; }
-#new-session:disabled, #undo:disabled { opacity: 0.4; cursor: not-allowed; }
+#stop { margin-left: auto; font-size: 0.8rem; }
+#stop:hover, #new-session:hover, #undo:hover { background: #3a3a3a; color: #ddd; }
+#stop:disabled, #new-session:disabled, #undo:disabled { opacity: 0.4; cursor: not-allowed; }
 /* Slow spin on the new-session icon while a sleep cycle saves memories */
 body.sleeping #new-session {
   color: #ff9800;

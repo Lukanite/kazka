@@ -8,6 +8,7 @@ const fileInput   = document.getElementById('file-input');
 const previewStrip = document.getElementById('preview-strip');
 const newSessionBtn = document.getElementById('new-session');
 const undoBtn       = document.getElementById('undo');
+const stopBtn       = document.getElementById('stop');
 const modalOverlay  = document.getElementById('modal-overlay');
 const saveMemoriesToggle = document.getElementById('save-memories');
 const modalHint     = document.getElementById('modal-hint');
@@ -520,6 +521,7 @@ function connect() {
     attachBtn.disabled = false;
     newSessionBtn.disabled = false;
     undoBtn.disabled = false;
+    stopBtn.disabled = false;
     input.focus();
     reconnectDelay = 1000;
   };
@@ -531,6 +533,7 @@ function connect() {
     attachBtn.disabled = true;
     newSessionBtn.disabled = true;
     undoBtn.disabled = true;
+    stopBtn.disabled = true;
     closeModal();
     currentMsg = null;
     setTimeout(connect, reconnectDelay);
@@ -813,6 +816,13 @@ function confirmNewSession() {
   }
   closeModal();
 }
+
+stopBtn.addEventListener('click', () => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    // Stops generation and speech; the server echoes 'cancelled' if a reply was open
+    ws.send(JSON.stringify({ type: 'control', action: 'cancel' }));
+  }
+});
 
 undoBtn.addEventListener('click', () => {
   if (ws && ws.readyState === WebSocket.OPEN) {

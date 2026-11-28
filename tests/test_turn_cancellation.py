@@ -89,6 +89,7 @@ class RecordingOutput(OutputPlugin):
         self.chunks = []
         self.cancels = []
         self.cancel_result = None  # What on_cancel returns (None, a TurnEdit or EDIT_DEFERRED)
+        self.edits = []
 
     def start(self):
         pass
@@ -98,6 +99,9 @@ class RecordingOutput(OutputPlugin):
 
     def output(self, text, metadata):
         self.chunks.append((text, dict(metadata)))
+
+    def on_turn_edited(self, turn_id, message_id, heard_text):
+        self.edits.append((message_id, heard_text))
 
     def output_chunk(self, text, metadata, is_final=False):
         self.chunks.append((text, dict(metadata)))
@@ -423,6 +427,7 @@ class EngineEditTests(EngineTurnTestCase):
         self.assertTrue(reply.interrupted)
         self.assertEqual(reply.api_content(), f"Sure. {INTERRUPTED_MARKER}")
         self.assertEqual(self.history[2].content, "wait")
+        self.assertEqual(self.output.edits, [(reply_id, "Sure. ")])  # Outputs told about the rewrite
 
     def test_missing_report_times_out(self):
         saved = engine_module.EDIT_REPORT_TIMEOUT_SECONDS
@@ -616,6 +621,81 @@ class TestTTSHeardPrefix(unittest.TestCase):
         self.plugin._speaking = ('T', 'm1')
         self.assertIs(self.plugin.on_cancel('T', {'turn_id': 'T'}), EDIT_DEFERRED)
         self.assertEqual(self.plugin._report_owed, 'T')
+
+
+class TestCancelTriggers(unittest.TestCase):
+    """Things that cancel a turn, and how outputs react."""
+
+    class FakeEngine:
+        def __init__(self):
+            self.cancels = []
+
+        def cancel_turn(self, reason=""):
+            self.cancels.append(reason)
+
+        def has_endpoint(self, *args):
+            return False
+
+        def register_endpoint(self, *args):
+            pass
+
+    class FakeServer:
+        def __init__(self):
+            self.messages = []
+            self.marks = []
+
+        def broadcast(self, message):
+            self.messages.append(message)
+
+        def record_mark(self, message_id, heard_text):
+            self.marks.append((message_id, heard_text))
+
+    def test_web_output_only_reports_cancel_for_open_reply(self):
+        from plugins.outputs.web_output_plugin import WebOutputPlugin
+        server = self.FakeServer()
+        plugin = WebOutputPlugin(self.FakeEngine(), server)
+
+        plugin.output_chunk("done", {'message_id': 'm1'}, is_final=True)
+        plugin.on_cancel('t1', {})
+        self.assertNotIn("cancelled", [m['type'] for m in server.messages])
+
+        plugin.output_chunk("half", {'message_id': 'm2'}, is_final=False)
+        plugin.on_cancel('t2', {})
+        self.assertEqual(server.messages[-1], {"type": "cancelled", "turn_id": "t2"})
+
+        plugin.on_turn_edited('t2', 'm2', "ha")
+        self.assertEqual(server.marks, [('m2', "ha")])
+
+    def test_web_stop_button_cancels(self):
+        from plugins.inputs.web.web_plugin import WebInputPlugin
+        engine = self.FakeEngine()
+        plugin = WebInputPlugin.__new__(WebInputPlugin)  # Skip creating a real server
+        plugin.engine = engine
+        plugin._on_control("cancel")
+        self.assertEqual(len(engine.cancels), 1)
+
+    def test_voice_barge_in_on_ptt_and_button_wake(self):
+        from plugins.inputs.voice.voice_plugin import VoiceInputPlugin
+
+        class Vad:
+            def reset(self):
+                pass
+
+        engine = self.FakeEngine()
+        voice = VoiceInputPlugin(engine)
+        voice.vad_processor = Vad()
+
+        voice._on_ptt_started({})
+        self.assertEqual(engine.cancels, ["barge-in: push-to-talk"])
+
+        voice.state = "WAITING"
+        voice._on_wake_requested({'source': 'button'})
+        self.assertEqual(engine.cancels[-1], "barge-in: button wake")
+
+        voice.state = "WAITING"
+        voice.barge_in = False
+        voice._on_ptt_started({})
+        self.assertEqual(len(engine.cancels), 2)
 
 
 if __name__ == '__main__':

@@ -63,13 +63,16 @@ class WebInputPlugin(InputPlugin):
     def _on_control(self, action: str):
         """Called by the WebServer when a client sends an engine control action.
 
-        Allowlisted to the two safe session controls so a client can't drive
+        Allowlisted to the safe session controls so a client can't drive
         arbitrary engine internals over the socket.
         """
         if action == "sleep":
             self.engine.sleep()
         elif action == "reset":
             self.engine.reset_conversation()
+        elif action == "cancel":
+            # Stop button: stop generating and speaking
+            self.engine.cancel_turn("web stop button")
         elif action == "undo":
             # Undo the last turn — engine fires on_undo, which broadcasts
             # undo_last to all clients (same path the edit flow uses).

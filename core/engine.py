@@ -761,6 +761,13 @@ class AssistantEngine:
             record.message_ids = [i for i in record.message_ids if i in remaining]
             record.assistant_ids = [i for i in record.assistant_ids if i in remaining]
 
+            for plugin in self.output_plugins.values():
+                try:
+                    if plugin.should_handle(record.metadata):
+                        plugin.on_turn_edited(record.turn_id, cut.message_id, cut.heard_text)
+                except Exception as e:
+                    print(f"⚠️  Error notifying output {plugin.name} of edit: {e}")
+
     def _drain_deferred(self):
         """
         Run requests that were held back, until one starts another turn.

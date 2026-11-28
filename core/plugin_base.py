@@ -215,6 +215,17 @@ class OutputPlugin(ABC):
         self._metadata_buffer = {}
         return None
 
+    def on_turn_edited(self, turn_id: str, message_id: str, heard_text: str):
+        """
+        A cancelled (or user-marked) turn was rewritten to what the user got.
+
+        Called on the engine thread when an edit is applied: message_id now
+        ends after heard_text, and later assistant text in the turn is gone
+        from the assistant's memory. Override to show it (e.g. dim the
+        unheard part in a UI). Default: no-op.
+        """
+        pass
+
     def tool_call(self, event, metadata: Dict[str, Any]):
         """
         Handle a tool-call notification (LLM is about to execute a tool).
