@@ -6,6 +6,7 @@ Handles requests to various LLM providers and manages conversation context.
 import requests
 import socket
 import json
+import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -280,9 +281,11 @@ class LLMInterface:
             "stream": False  # Will be overridden by caller
         }
 
-        # Add max_tokens for chat queries if configured
-        if config.assistant.max_chat_tokens is not None:
-            payload["max_tokens"] = config.assistant.max_chat_tokens
+        # Add max_tokens for chat queries if configured: the answer limit,
+        # plus room for thinking when it's on (reasoning counts toward max_tokens)
+        if config.assistant.max_chat_tokens:
+            payload["max_tokens"] = config.assistant.max_chat_tokens + (
+                config.assistant.thinking_budget if config.assistant.enable_thinking_mode else 0)
 
         # Add tools if provided (OpenAI function calling format)
         if tools:
@@ -665,32 +668,71 @@ class LLMInterface:
         Uses this instance's system prompt as-is — callers that need a neutral
         task prompt should initialize the LLMInterface with one.
 
+        Always streams, so the read timeout measures how long the server has
+        gone silent rather than how long the whole answer takes: a slow model
+        keeps going, a hung request still fails. Thinking and token limits
+        follow the [memory] settings, not the conversation's.
+
         Args:
             prompt: Direct prompt to send to the model
-            max_tokens: Maximum tokens to generate (overrides config.assistant.max_task_tokens)
+            max_tokens: Answer token limit (overrides config.memory.max_task_tokens);
+                the thinking budget is added on top when thinking is on
 
         Returns:
-            LLM's response text
+            LLM's response text, or '' if the request failed
         """
-        print(f"   [Brain] Sending chat completion for background task...")
+        print(f"   [Brain] Streaming background task from {self.model}...")
+        start = time.monotonic()
+        text_parts: List[str] = []
+        thinking_chars = 0
 
         try:
             payload = self._build_query_payload(prompt, conversation_history=None, tools=None)
-            payload["stream"] = False
-            effective_max_tokens = max_tokens if max_tokens is not None else config.assistant.max_task_tokens
-            if effective_max_tokens is not None:
-                payload["max_tokens"] = effective_max_tokens
+            payload["stream"] = True
+            answer_tokens = max_tokens if max_tokens is not None else (
+                config.memory.max_task_tokens or config.assistant.max_chat_tokens)
+            self._apply_task_limits(payload, answer_tokens)
 
-            accumulated_content = ""
-            for event in self._handle_complete_response(payload):
+            for event in self._handle_streaming_response(payload):
                 if isinstance(event, ContentChunk):
-                    accumulated_content += event.content
-
-            return accumulated_content.strip() if accumulated_content else ''
+                    text_parts.append(event.content)
+                elif isinstance(event, ThinkingChunk):
+                    thinking_chars += len(event.content)
 
         except Exception as e:
-            print(f"   ❌ Chat completion task error: {e}")
+            print(f"   ❌ Chat completion task error after {time.monotonic() - start:.0f}s: {e}")
             return ''
+
+        text = "".join(text_parts).strip()
+        thinking_note = f", after {thinking_chars} chars of thinking" if thinking_chars else ""
+        print(f"   [Brain] Background task done in {time.monotonic() - start:.0f}s "
+              f"({len(text)} chars{thinking_note})")
+        return text
+
+    def _apply_task_limits(self, payload: Dict[str, Any], answer_tokens: Optional[int]):
+        """
+        Set max_tokens and thinking on a background task payload from the
+        [memory] settings, replacing the conversation's.
+
+        max_tokens is the answer limit plus thinking_budget when thinking is
+        on, since reasoning counts toward it; no limit is sent when
+        answer_tokens is unset. Thinking itself goes through
+        chat_template_kwargs, which is only sent when the payload already has
+        it or thinking is wanted, because some servers reject parameters they
+        don't know.
+        """
+        payload.pop("max_tokens", None)
+        if answer_tokens:
+            payload["max_tokens"] = answer_tokens + (
+                config.memory.thinking_budget if config.memory.enable_thinking_mode else 0)
+
+        template_kwargs = dict(payload.get("chat_template_kwargs") or {})
+        if config.memory.enable_thinking_mode:
+            template_kwargs["enable_thinking"] = True
+        elif "enable_thinking" in template_kwargs:
+            template_kwargs["enable_thinking"] = False
+        if template_kwargs:
+            payload["chat_template_kwargs"] = template_kwargs
 
     def warmup_cache(self, tools=None, test_message: str = "Hello, this is a warmup query to preload the system prompt.") -> bool:
         """

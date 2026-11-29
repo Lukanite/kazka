@@ -65,12 +65,31 @@ system_prompt_file = "prompts/system_prompt.txt"
 character_prompt_file = "prompts/character_prompt.txt"
 enable_thinking_mode = false
 max_chat_tokens = 1024
-max_task_tokens = 4096
+thinking_budget = 4096
 ```
 
 - **`name`**: Your assistant's name — used in console output, memory display, and conversation logs
 - **`system_prompt_file`**: Path to a text file defining your assistant's personality and behavior
-- **`enable_thinking_mode`**: Enable LLM chain-of-thought reasoning (slower but more capable)
+- **`enable_thinking_mode`**: Enable LLM chain-of-thought reasoning in conversation (slower but more capable)
+- **`max_chat_tokens`**: Token limit for a reply's answer
+- **`thinking_budget`**: Tokens of thinking allowed on top of the answer when thinking is on. Requests then ask for `max_chat_tokens + thinking_budget` in total (5120 above). Anthropic's API enforces the budget (minimum 1024); OpenAI-compatible servers just get the extra room and decide how long to think themselves
+
+### Memory Tasks
+
+Forming memories during sleep runs as separate background LLM tasks, with their own settings in the `memory` section:
+
+```toml
+[memory]
+enable_thinking_mode = false
+max_task_tokens = 2048
+thinking_budget = 8192
+```
+
+- **`enable_thinking_mode`**: Let the LLM think before answering memory tasks. Off by default, and it is switched off explicitly, since some providers think unless told not to
+- **`max_task_tokens`**: Token limit for each memory task's answer
+- **`thinking_budget`**: Tokens of thinking allowed on top of the answer when thinking is on, as in `[assistant]` (10240 in total above)
+
+Background tasks always stream, so `[network] read_timeout_seconds` only fails a task when the server goes silent for that long, not when a long answer is still arriving.
 
 ### Network / API
 
