@@ -26,6 +26,7 @@ class WebOutputPlugin(OutputPlugin):
     def __init__(self, engine: 'AssistantEngine', web_server: WebServer):
         super().__init__(engine, "web")
         self._server = web_server
+        self._streaming = False  # A reply (or its thinking) is open in clients
 
     def start(self):
         # Register endpoint so other plugins can push state updates
@@ -50,18 +51,15 @@ class WebOutputPlugin(OutputPlugin):
         is_thinking = metadata.get('is_thinking', False)
 
         if is_thinking:
+            self._streaming = True
             self._server.broadcast({
                 "type": "thinking",
                 "text": text,
             })
             return
 
-        self._server.broadcast({
-            "type": "chunk",
-            "text": text,
-            "is_final": is_final,
-            "source": metadata.get("source", "UNKNOWN"),
-        })
+        self._streaming = not is_final
+        self._server.broadcast(self._chunk_message(text, is_final, metadata))
 
         # Keep parent buffer in sync so output() is correct if ever called
         self._chunk_buffer += text
@@ -85,16 +83,41 @@ class WebOutputPlugin(OutputPlugin):
             })
             return
 
-        self._server.broadcast({
+        self._server.broadcast(self._chunk_message(text, True, metadata))
+
+    @staticmethod
+    def _chunk_message(text: str, is_final: bool, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """A 'chunk' message; carries message_id so the UI can mark where the user stopped reading."""
+        message = {
             "type": "chunk",
             "text": text,
-            "is_final": True,
+            "is_final": is_final,
             "source": metadata.get("source", "UNKNOWN"),
-        })
+        }
+        if metadata.get("message_id"):
+            message["message_id"] = metadata["message_id"]
+        return message
 
     def should_handle(self, metadata: Dict[str, Any]) -> bool:
         """Broadcast everything — the web UI is an observer of the whole session."""
         return True
+
+    def on_cancel(self, turn_id: str, metadata: Dict[str, Any]):
+        """Tell clients to close the open bubble and mark it interrupted."""
+        super().on_cancel(turn_id, metadata)
+        if self._streaming:
+            # Only when a reply is open; a cancel that just stops TTS on a
+            # finished reply has nothing to close here.
+            self._streaming = False
+            self._server.broadcast({
+                "type": "cancelled",
+                "turn_id": turn_id,
+            })
+        return None
+
+    def on_turn_edited(self, turn_id: str, message_id: str, heard_text: str):
+        """Show clients where Kazka now believes the user stopped (e.g. a TTS cut)."""
+        self._server.record_mark(message_id, heard_text)
 
     # ------------------------------------------------------------------
     # Tool call rendering

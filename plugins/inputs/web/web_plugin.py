@@ -40,9 +40,17 @@ class WebInputPlugin(InputPlugin):
         self.web_server.stop()
         print("🛑 Web input plugin stopped")
 
-    def _on_text_received(self, text: str, images: list = None):
-        """Called by the WebServer when a client sends a text_input message."""
-        self.emit_input(text, {"source": "WEB"}, images=images)
+    def _on_text_received(self, text: str, images: list = None, edit: dict = None):
+        """
+        Called by the WebServer when a client sends a text_input message.
+
+        edit, if given, marks where the user stopped reading the previous
+        reply; the engine rewrites that reply to match before this input runs.
+        """
+        metadata = {"source": "WEB"}
+        if edit:
+            metadata["edit"] = edit
+        self.emit_input(text, metadata, images=images)
 
     def _on_edit_last(self, text: str, images: list = None):
         """Called by the WebServer when a client edits their last message."""
@@ -55,13 +63,16 @@ class WebInputPlugin(InputPlugin):
     def _on_control(self, action: str):
         """Called by the WebServer when a client sends an engine control action.
 
-        Allowlisted to the two safe session controls so a client can't drive
+        Allowlisted to the safe session controls so a client can't drive
         arbitrary engine internals over the socket.
         """
         if action == "sleep":
             self.engine.sleep()
         elif action == "reset":
             self.engine.reset_conversation()
+        elif action == "cancel":
+            # Stop button: stop generating and speaking
+            self.engine.cancel_turn("web stop button")
         elif action == "undo":
             # Undo the last turn — engine fires on_undo, which broadcasts
             # undo_last to all clients (same path the edit flow uses).

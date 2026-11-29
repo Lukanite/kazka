@@ -31,6 +31,7 @@ max_task_tokens = 4096
 
 [network]
 enable_streaming = true
+read_timeout_seconds = 120.0  # Maximum wait for headers or between incoming bytes
 enable_cache_warming = true    # Warms the KV cache before first inference
 
 # --- Active: OpenAI ---
@@ -87,6 +88,8 @@ vocab_prompt = "Kitsune,Kazka"  # Phonetic context for Whisper; also prevents pr
 # Known misheard variants — add more if the wake word is being missed
 phonetic_aliases = ["kamiska"]
 max_levenshtein_distance = 1
+# Saying the wake word (or pressing the button) while Kazka is talking stops the reply
+barge_in = true
 
 
 [tts]

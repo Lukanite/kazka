@@ -51,6 +51,12 @@ class VoiceInputPlugin(InputPlugin):
     - voice.wake_requested: Skip wake word and start listening
     - voice.ptt_started: Start push-to-talk recording
     - voice.ptt_stopped: Stop PTT and process
+
+    Barge-in: starting to listen (verified wake word, button wake, PTT)
+    cancels the reply in progress, so Kazka stops talking when you start.
+    Disable with [wake_word] barge_in = false. Plain speech without the
+    wake word doesn't interrupt: without echo cancellation, Kazka's own
+    voice would trigger it.
     """
 
     def __init__(self, engine: 'AssistantEngine', plugin_config: Dict[str, Any] = None):
@@ -63,6 +69,7 @@ class VoiceInputPlugin(InputPlugin):
         """
         super().__init__(engine, "voice")
         self.plugin_config = plugin_config or {}
+        self.barge_in = self.plugin_config.get('barge_in', config.wake_word.barge_in)
 
         # State machine
         self._state = "WAITING"
@@ -268,6 +275,7 @@ class VoiceInputPlugin(InputPlugin):
         # Verify using phonetic matching
         if self.wake_word_verifier.verify_wake_word(text):
             print(f"   ✅ VERIFIED!")
+            self._barge_in("wake word")
 
             # Transition to listening state
             self.state = "LISTENING"
@@ -369,6 +377,7 @@ class VoiceInputPlugin(InputPlugin):
         if self.state == "WAITING":
             source = data.get('source', 'external')
             print(f"\n[🔘 {source}] Wake triggered - skipping to LISTENING!")
+            self._barge_in(f"{source} wake")
 
             # Snapshot preroll and transition to listening
             self._verification_preroll = list(self.preroll_buffer)
@@ -388,6 +397,7 @@ class VoiceInputPlugin(InputPlugin):
         """
         if self.state == "WAITING":
             print("\n[🔘 Button] PTT started (hold to speak)")
+            self._barge_in("push-to-talk")
             self.command_buffer = []
             self.state = "PTT"
             self._notify_led_state()
@@ -411,6 +421,11 @@ class VoiceInputPlugin(InputPlugin):
                 args=('PTT',),
                 daemon=True
             ).start()
+
+    def _barge_in(self, trigger: str):
+        """Stop the reply in progress because the user started talking."""
+        if self.barge_in:
+            self.engine.cancel_turn(f"barge-in: {trigger}")
 
     def _on_get_state(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """

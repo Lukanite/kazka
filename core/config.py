@@ -142,6 +142,7 @@ class NetworkConfig:
     enable_cache_warming: bool = True  # Warm up LLM prompt cache on startup
     # Streaming settings
     enable_streaming: bool = True  # Enable streaming LLM responses for real-time console output
+    read_timeout_seconds: float = 120.0  # Maximum idle time during a chat request
     # Arbitrary params merged verbatim into the LLM request body (provider-specific passthrough)
     extra_body: dict = field(default_factory=dict)
 
@@ -171,6 +172,7 @@ class WakeWordConfig:
     # Phonetic verification settings
     phonetic_aliases: list = None  # Known misheard variants of the wake word
     max_levenshtein_distance: int = 1  # Max edit distance for fuzzy phonetic matching
+    barge_in: bool = True  # Starting to listen (wake word, button, PTT) cancels the reply in progress
 
     def __post_init__(self):
         """Initialize default values for mutable fields."""
@@ -501,6 +503,7 @@ class Config:
         lines.append(f'api_type = {v(n.api_type)}')
         lines.append(f'enable_cache_warming = {v(n.enable_cache_warming)}')
         lines.append(f'enable_streaming = {v(n.enable_streaming)}')
+        lines.append(f'read_timeout_seconds = {v(n.read_timeout_seconds)}')
         if n.extra_body:
             lines.append(self._dict_to_toml_section({"extra_body": n.extra_body}, "network"))
 
@@ -518,6 +521,7 @@ class Config:
         lines.append(f'vocab_prompt = {v(ww.vocab_prompt)}')
         lines.append(f'phonetic_aliases = {v(ww.phonetic_aliases)}')
         lines.append(f'max_levenshtein_distance = {v(ww.max_levenshtein_distance)}')
+        lines.append(f'barge_in = {v(ww.barge_in)}')
 
         lines.append("\n[tts]")
         lines.append(f'binary_path = {v(t.binary_path)}')

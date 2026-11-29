@@ -255,6 +255,11 @@ register_tool("my_tool", _make_my_tool,
               description="What the tool does")
 ```
 
+`execute()` runs on the turn's worker thread, not the engine thread (see
+[Turns and Cancellation](#turns-and-cancellation)), so anything it shares
+with plugins must be thread-safe. Once a tool starts it always runs to
+completion, even if the user cancels the turn meanwhile.
+
 ### Resources: Sharing Between Plugins and Tools
 
 When two plugins need to share an object (e.g. the web server is used by
@@ -342,6 +347,7 @@ pick from this table first:
 |-----------------|-----|-----------|--------|
 | Feed user input into the LLM pipeline | `emit_input()` (InputPlugin) | input → engine | async |
 | Receive assistant output (text, tool calls) | `output()` / `output_chunk()` (OutputPlugin) | engine → outputs (broadcast) | async, engine thread |
+| Stop the reply in progress (barge-in, stop key) | `engine.cancel_turn(reason)` | any thread → engine | async |
 | Call one specific peer plugin at runtime | **Endpoints** | plugin ↔ plugin (1-1) | async or sync |
 | Hold a reference to a peer plugin's API | **Resources** | wired once at build time | n/a (DI) |
 | React to engine lifecycle (interaction/sleep/undo) | **Service hooks** | engine → service plugin | sync, engine thread |
@@ -406,7 +412,7 @@ Prefer resources over endpoints when:
 | Hook | When |
 |------|------|
 | `on_interaction_start(text, metadata, images)` | Interaction starting (user input or wake), before LLM dispatch |
-| `on_interaction_end()` | LLM finished responding to a user turn |
+| `on_interaction_end()` | Turn ended (finished, failed or cancelled) and its history is committed |
 | `on_sleep_start()` | Start of a sleep cycle, before memory formation (sleep only, not reset) |
 | `on_session_ready()` | A fresh conversation context is live: at startup, and after every sleep or reset |
 | `on_undo()` | After a turn was successfully undone |
@@ -421,6 +427,76 @@ All hooks run *inline on the engine thread*. That means:
   own thread.
 - `endpoint_call` from a hook is safe — it short-circuits to a direct dispatch
   when invoked on the engine thread.
+
+### Turns and Cancellation
+
+A *turn* is one input plus everything the LLM does in reply: streamed text,
+tool calls, continuations. Each turn runs on its own worker thread
+(`core/turn.py`), so the engine thread keeps servicing endpoints and
+broadcasts while the model is generating.
+
+- **History is committed once, at the end of the turn.** The worker stages
+  its messages and the engine appends them when the turn ends, so history is
+  still only changed on the engine thread.
+- **Requests that touch the conversation wait for the active turn.** A new
+  input or wake is queued until the turn ends. Shutdown, sleep, reset and undo
+  cancel the turn first, then run before any queued inputs.
+- **`engine.cancel_turn(reason)` stops a turn.** It stops forwarding LLM events immediately,
+  lets a running tool finish (for up to 10 s), and keeps what was generated:
+  partial text is stored as an assistant message with `interrupted=True`. If
+  nothing is generating, outputs are still told to stop presenting the last
+  turn, so TTS that's still speaking goes quiet. Once LLM response headers arrive,
+  Stop interrupts a blocked body read on Linux (including the Pi, with any
+  urllib3 from 1.26). On Windows, an abandoned request lingers in the
+  background until the read timeout. Before headers arrive, the connection
+  timeout is 10 seconds and the read inactivity timeout is
+  `network.read_timeout_seconds` (default 120). These trigger it:
+  - **Voice barge-in:** saying the wake word (once verified), a button press,
+    or starting push-to-talk while Kazka is talking. Turn this off with
+    `[wake_word] barge_in = false`. Ordinary speech without the wake word
+    doesn't interrupt, because without echo cancellation Kazka's own voice
+    would set it off.
+  - **The web UI's ■ Stop button.**
+  - **The `c` key** in the text plugin.
+- **Output plugins get `on_cancel(turn_id, metadata)`** for turns they
+  handled. Close anything left open, because no `is_final` chunk will
+  follow. `QueuedOutputPlugin` already drops the turn's queued items; override
+  `interrupt_current()` to cut off the item being processed (TTS stops
+  mid-sentence this way).
+- Output metadata carries `turn_id`, and content chunks also carry
+  `message_id`, which matches the `HistoryMessage.message_id` that the text
+  ends up in.
+
+#### Edits: remembering what the user actually got
+
+A reply can be generated far faster than it's spoken, so a cancelled turn is
+rewritten to end where the user stopped perceiving it:
+
+- `on_cancel()` returns where the user got to through that output:
+  - `None`: they got everything this output was given;
+  - `TurnEdit(message_id, heard_text)`: they got as far as `heard_text`, which
+    is a prefix of that message;
+  - `EDIT_DEFERRED`: not known yet. Call `engine.report_turn_edit()` once it
+    is. TTS does this when playback stops.
+- The engine applies one cut before the next request that reads or changes
+  history (usually the next input, which waits up to 2 s for deferred
+  reports):
+  - a cut the user marked in the web UI wins;
+  - otherwise the earliest cut wins. What was broadcast always counts as a
+    candidate.
+- The cut message keeps only `heard_text` and is marked `interrupted`. Later
+  assistant text in the turn is dropped, but tool calls and results stay,
+  because the tools really ran. The model sees interrupted messages ending in
+  `[interrupted by the user]`, which the system prompt explains.
+- TTS reports the raw text through the last sentence it fully spoke. It works
+  this out from the fraction of audio played (remote TTS) or from a typical
+  speaking rate (Piper).
+- Outputs get `on_turn_edited(turn_id, message_id, heard_text)` once a cut is
+  applied. The web UI uses it to dim what Kazka believes you didn't hear or
+  read, including cuts reported by TTS.
+- In the web UI, click a word in the latest reply to mark where you stopped
+  reading. The mark is sent with your next message, and Kazka remembers the
+  reply as ending there.
 
 ## Voice Plugin States
 

@@ -55,6 +55,8 @@ class WebServer:
         self._history: Deque[dict] = deque(maxlen=self._HISTORY_MAX)
         self._last_state: Optional[dict] = None  # Only the most recent state matters
         self._chunk_accumulator: str = ""    # Accumulates streaming content tokens for history
+        self._chunk_message_id: Optional[str] = None  # message_id of the accumulating chunk
+        self._chunk_source: str = "UNKNOWN"
         self._thinking_accumulator: str = "" # Accumulates streaming thinking tokens for history
         self._history_lock = threading.Lock()
 
@@ -108,7 +110,16 @@ class WebServer:
                     if msg_type == "text_input":
                         text = msg.get("text", "").strip()
                         images = msg.get("images", [])
+                        edit = msg.get("edit")
+                        if (isinstance(edit, dict)
+                                and isinstance(edit.get("message_id"), str)
+                                and isinstance(edit.get("heard_text"), str)):
+                            edit = {"message_id": edit["message_id"], "heard_text": edit["heard_text"]}
+                        else:
+                            edit = None
                         if text or images:
+                            # The engine confirms the mark via record_mark()
+                            # once it rewrites the reply.
                             # Record user message in history for catch-up
                             user_msg = {"type": "user_input", "text": text}
                             if images:
@@ -116,7 +127,7 @@ class WebServer:
                             with self._history_lock:
                                 self._history.append(user_msg)
                             if self._input_callback:
-                                self._input_callback(text, images or None)
+                                self._input_callback(text, images or None, edit)
 
                     elif msg_type == "edit_last":
                         text = msg.get("text", "").strip()
@@ -153,8 +164,13 @@ class WebServer:
     # Input callback
     # ------------------------------------------------------------------
 
-    def set_input_callback(self, callback: Callable[[str], None]):
-        """Register the function called when a client sends text input."""
+    def set_input_callback(self, callback: Callable[..., None]):
+        """
+        Register the function called when a client sends text input:
+        callback(text, images, edit), where edit is None or
+        {"message_id", "heard_text"} marking where the user stopped reading
+        the previous reply.
+        """
         self._input_callback = callback
 
     def set_edit_callback(self, callback: Callable[[str], None]):
@@ -233,6 +249,26 @@ class WebServer:
             self._history.append(msg)
         self.broadcast(msg)
 
+    def record_mark(self, message_id: str, heard_text: str):
+        """
+        Show that a reply now ends at heard_text in the assistant's memory
+        (a TTS cut, or a mark a user sent), in every client and on replay.
+        """
+        msg = {"type": "marked", "message_id": message_id, "heard_text": heard_text}
+        with self._history_lock:
+            # Insert after the reply's chunks so replay finds its bubble
+            index = len(self._history)
+            for i in range(len(self._history) - 1, -1, -1):
+                if self._history[i].get("message_id") == message_id:
+                    index = i + 1
+                    break
+            if len(self._history) == self._history.maxlen:
+                # A full deque can't grow; drop the oldest entry first
+                self._history.popleft()
+                index = max(index - 1, 0)
+            self._history.insert(index, msg)
+        self.broadcast(msg)
+
     def undo_last_exchange(self):
         """
         Remove the last user message and its assistant response from history,
@@ -305,6 +341,9 @@ class WebServer:
                         "text": self._thinking_accumulator,
                     })
                     self._thinking_accumulator = ""
+                if message.get("message_id"):
+                    self._chunk_message_id = message["message_id"]
+                self._chunk_source = message.get("source", self._chunk_source)
                 if message.get("is_final"):
                     full_text = self._chunk_accumulator + message.get("text", "")
                     self._history.append({
@@ -312,11 +351,27 @@ class WebServer:
                         "text": full_text,
                         "is_final": True,
                         "source": message.get("source", "UNKNOWN"),
+                        "message_id": self._chunk_message_id,
                     })
                     self._chunk_accumulator = ""
+                    self._chunk_message_id = None
                     self._thinking_accumulator = ""
                 else:
                     self._chunk_accumulator += message.get("text", "")
+            elif msg_type == "cancelled":
+                # The open reply was cut off and won't get an is_final chunk
+                if self._chunk_accumulator:
+                    self._history.append({
+                        "type": "chunk",
+                        "text": self._chunk_accumulator,
+                        "is_final": True,
+                        "interrupted": True,
+                        "source": self._chunk_source,
+                        "message_id": self._chunk_message_id,
+                    })
+                self._chunk_accumulator = ""
+                self._chunk_message_id = None
+                self._thinking_accumulator = ""
             elif msg_type in ("tool_call", "tool_result"):
                 # Flush any in-flight chunk/thinking before recording the tool event,
                 # so replay order matches live order.
@@ -331,9 +386,11 @@ class WebServer:
                         "type": "chunk",
                         "text": self._chunk_accumulator,
                         "is_final": True,
-                        "source": "UNKNOWN",
+                        "source": self._chunk_source,
+                        "message_id": self._chunk_message_id,
                     })
                     self._chunk_accumulator = ""
+                    self._chunk_message_id = None
                 self._history.append(message)
             elif msg_type == "state":
                 self._last_state = message  # Only latest state is useful

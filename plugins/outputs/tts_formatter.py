@@ -212,6 +212,58 @@ def format_for_tts(text: str) -> str:
     return formatter.format_for_tts(text)
 
 
+_SENTENCE_END = '.!?…'
+_CLOSERS = '"\'”’)]*'
+
+
+def split_sentences(text: str) -> list:
+    """
+    Split raw text into sentences, losslessly: ''.join(result) == text.
+
+    Splits after sentence-ending punctuation (plus any closing quotes or
+    brackets) followed by whitespace, and at line breaks. Never splits inside
+    [stage directions] or (parentheticals), so each piece formats for TTS the
+    same way it would as part of the whole. Trailing whitespace stays with
+    the sentence before it.
+    """
+    pieces = []
+    start = 0
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in '[(':
+            depth += 1
+        elif ch in '])' and depth > 0:
+            depth -= 1
+
+        boundary = False
+        if depth == 0 and ch == '\n':
+            boundary = True
+        elif depth == 0 and ch in _SENTENCE_END:
+            j = i + 1
+            while j < n and text[j] in _SENTENCE_END + _CLOSERS:
+                j += 1
+            if j >= n or text[j].isspace():
+                i = j - 1
+                boundary = True
+
+        if boundary:
+            j = i + 1
+            while j < n and text[j].isspace():
+                j += 1
+            pieces.append(text[start:j])
+            start = j
+            i = j
+            continue
+        i += 1
+
+    if start < n:
+        pieces.append(text[start:])
+    return pieces
+
+
 if __name__ == "__main__":
     # Test the formatter with sample text
     sample_text = """*Eyes narrow, assessing*

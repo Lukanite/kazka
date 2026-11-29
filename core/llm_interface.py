@@ -4,13 +4,70 @@ Handles requests to various LLM providers and manages conversation context.
 """
 
 import requests
+import socket
 import json
+import uuid
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
-from typing import Dict, List, Optional, Any, Generator
+from typing import Callable, Dict, List, Optional, Any, Generator, TYPE_CHECKING
 from dataclasses import dataclass, field
 from abc import ABC
 from core.config import config
 from core.tool_manager import ToolManager
+
+if TYPE_CHECKING:
+    from core.turn import TurnState, CancelToken
+
+
+# Transport for both providers shares the token of the current turn worker.
+_chat_cancel = ContextVar("chat_cancel", default=None)
+
+
+def _body_read_interrupter(raw, cleanup: ExitStack) -> Optional[Callable[[], None]]:
+    """
+    Build a callable that unblocks a thread reading ``raw``'s body, or None.
+
+    urllib3 2.3+ has HTTPResponse.shutdown(). Older urllib3 (1.26 on the Pi)
+    only exposes fileno(), so duplicate it while the response still owns it:
+    Stop then never acts on a descriptor that was closed and reused.
+    shutdown() acts on the socket, not the descriptor, so shutting down the
+    duplicate interrupts the original read, and closing the duplicate (via
+    ``cleanup``) leaves the connection alone.
+
+    Linux and macOS wake a blocked recv() on shutdown. Windows doesn't, so
+    there the read timeout bounds an abandoned request.
+    """
+    shutdown = getattr(raw, "shutdown", None)
+    if not callable(shutdown):
+        try:
+            # The family only labels the Python object; shutdown() is a
+            # syscall on the descriptor, so IPv6 connections work too.
+            sock = socket.fromfd(raw.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+        except (AttributeError, OSError, ValueError):
+            return None  # No live socket; the read timeout still applies
+        cleanup.callback(sock.close)
+        shutdown = lambda: sock.shutdown(socket.SHUT_RD)
+
+    def interrupt():
+        try:
+            shutdown()
+        except Exception:
+            # Already closed by the peer or reader, or (urllib3 2.x) the body
+            # was fully read and the connection released to the pool.
+            pass
+
+    return interrupt
+
+
+def new_message_id() -> str:
+    """Identifier tying streamed ContentChunks to the HistoryMessage they become."""
+    return uuid.uuid4().hex[:12]
+
+
+# Appended to interrupted assistant text when sent to the model (see the
+# system prompt), so it can tell being cut off from a deliberately short reply.
+INTERRUPTED_MARKER = "[interrupted by the user]"
 
 
 # ============================================================================
@@ -33,9 +90,13 @@ class ContentChunk(ResponseEvent):
     - False: Intermediate streaming chunk, buffer until is_final=True
 
     Use Complete event to signal end of conversation turn.
+
+    message_id is set by ConversationManager and matches the message_id of
+    the HistoryMessage this text ends up in, so outputs can refer to it.
     """
     content: str
     is_final: bool = False
+    message_id: Optional[str] = None
 
     def __bool__(self):
         """Allow truth testing - empty content is falsy."""
@@ -107,6 +168,8 @@ class HistoryMessage:
     tool_call_id: Optional[str] = None       # Set on role="tool" messages
     source: Optional[str] = None             # Input source (VAD/PTT/TEXT/WEB) on user messages
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+    message_id: str = field(default_factory=new_message_id)  # Matches ContentChunk.message_id
+    interrupted: bool = False                # Assistant text cut off by a cancellation
 
     def api_role(self) -> str:
         """
@@ -120,9 +183,13 @@ class HistoryMessage:
         """
         Content as the model should see it: prefixed with a "[SOURCE]" tag
         when the message has an input source, or "[SYSTEM]" for system
-        notifications (see the system prompt). The stored content stays
-        untagged, so logs and UIs see the raw text.
+        notifications (see the system prompt). Interrupted assistant text
+        ends with INTERRUPTED_MARKER. The stored content stays untagged, so
+        logs and UIs see the raw text.
         """
+        if self.role == "assistant" and self.interrupted and isinstance(self.content, str):
+            return f"{self.content.rstrip()} {INTERRUPTED_MARKER}" if self.content.strip() \
+                else INTERRUPTED_MARKER
         tag_name = "SYSTEM" if self.role == "system" else self.source
         if not tag_name:
             return self.content
@@ -247,8 +314,8 @@ class LLMInterface:
             d: Dict[str, Any] = {"role": msg.api_role()}
             # Omit content when empty on tool-call assistant messages (some
             # APIs are picky about an empty "content" alongside tool_calls).
-            if msg.content or msg.tool_calls is None:
-                content = msg.api_content()
+            content = msg.api_content()
+            if content or msg.tool_calls is None:
                 if isinstance(content, list):
                     content = [
                         {
@@ -287,6 +354,23 @@ class LLMInterface:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    @contextmanager
+    def _chat_response(self, url, payload, headers):
+        token = _chat_cancel.get()
+        if token is not None and token.cancelled:
+            raise requests.RequestException("Turn cancelled")
+        # Ask for headers first even for a JSON response. This lets cancel
+        # interrupt a blocked body read in either protocol mode.
+        with requests.post(url, json=payload, headers=headers, stream=True,
+                           timeout=(10.0, config.network.read_timeout_seconds)) as response:
+            with ExitStack() as cleanup:
+                if token is not None:
+                    interrupt = _body_read_interrupter(response.raw, cleanup)
+                    if interrupt is not None:
+                        token.set_interrupt(interrupt)
+                        cleanup.callback(token.set_interrupt, None)
+                yield response
+
     def _make_request_to_url(self, payload: Dict[str, Any], url: str) -> requests.Response:
         """
         Make HTTP request to the LLM API using specified URL.
@@ -304,17 +388,14 @@ class LLMInterface:
         headers = self._build_headers()
 
         try:
-            response = requests.post(
-                url,
-                json=payload,
-                headers=headers,
-            )
-            # Debug: Log response status
-            print(f"   🔍 HTTP Status: {response.status_code}")
-            if response.status_code != 200:
-                print(f"   🔍 Response body: {response.text[:200]}...")
-            response.raise_for_status()
-            return response
+            with self._chat_response(url, payload, headers) as response:
+                print(f"   🔍 HTTP Status: {response.status_code}")
+                if response.status_code != 200:
+                    print(f"   🔍 Response body: {response.text[:200]}...")
+                response.raise_for_status()
+                # Cache the JSON body before closing the response.
+                _ = response.content
+                return response
         except requests.exceptions.ConnectionError:
             raise requests.RequestException("Failed to connect to LLM API")
         except requests.exceptions.HTTPError as e:
@@ -445,12 +526,7 @@ class LLMInterface:
         headers = self._build_headers()
 
         try:
-            with requests.post(
-                self.api_url,
-                json=payload,
-                headers=headers,
-                stream=True,
-            ) as response:
+            with self._chat_response(self.api_url, payload, headers) as response:
                 response.raise_for_status()
 
                 accumulated_content = ""
@@ -693,12 +769,13 @@ class ConversationManager:
         self.llm_interface = llm_interface
         self.conversation_history: List[HistoryMessage] = []
 
-    def add_message(self, role: str, content: str, images: Optional[list] = None, source: Optional[str] = None):
+    def build_message(self, role: str, content: str, images: Optional[list] = None,
+                      source: Optional[str] = None) -> HistoryMessage:
         """
-        Add a message to the conversation history.
+        Build a history message without adding it.
 
         Args:
-            role: Message role ('user' or 'assistant')
+            role: Message role ('user', 'assistant' or 'system')
             content: Message content
             images: Optional list of image dicts for vision queries.
                     Each dict: {"type": "base64", "data": "...", "media_type": "image/jpeg"}
@@ -714,108 +791,174 @@ class ConversationManager:
                     "media_type": img.get("media_type", "image/jpeg"),
                     "data": img["data"],
                 })
-            self.conversation_history.append(HistoryMessage(role=role, content=content_blocks, source=source))
-        else:
-            self.conversation_history.append(HistoryMessage(role=role, content=content, source=source))
+            return HistoryMessage(role=role, content=content_blocks, source=source)
+        return HistoryMessage(role=role, content=content, source=source)
 
-    def query_with_tools(self, user_message: str, tool_manager: Optional[ToolManager] = None, streaming: bool = False, images: Optional[list] = None, source: Optional[str] = None, role: str = "user"):
+    def add_message(self, role: str, content: str, images: Optional[list] = None, source: Optional[str] = None):
+        """Add a message to the conversation history (see build_message for args)."""
+        self.conversation_history.append(self.build_message(role, content, images=images, source=source))
+
+    def commit(self, messages: List[HistoryMessage]):
+        """Append a finished turn's messages to the history. Engine thread only."""
+        self.conversation_history.extend(messages)
+
+    def apply_cut(self, turn_message_ids: List[str], message_id: str, heard_text: str) -> bool:
         """
-        Unified query method with automatic tool call chaining.
+        Rewrite a committed turn to end where the user stopped perceiving it.
 
-        This is the PRIMARY query implementation for the voice assistant.
-        Handles both streaming and non-streaming modes with the same event-based interface.
-
-        Yields ResponseEvent objects as the conversation progresses:
-        - ContentChunk: Text content (streaming or complete)
-        - ToolExecuting: About to execute a tool
-        - ToolResult: Tool execution complete
-        - Continuation: Querying LLM again after tools
-        - Complete: Response fully done
+        The message ``message_id`` keeps only ``heard_text`` (which must be a
+        prefix of its text) and is marked interrupted. Later assistant text in
+        the turn is dropped. Tool calls and results are kept: the tools ran.
+        Engine thread only.
 
         Args:
-            user_message: User's message (use empty string for system-initiated queries)
+            turn_message_ids: IDs of the turn's messages
+            message_id: Assistant message the cut falls in
+            heard_text: Prefix of that message the user perceived
+
+        Returns:
+            True if history changed, False if nothing changed or the cut was invalid.
+        """
+        in_turn = set(turn_message_ids)
+        turn = [m for m in self.conversation_history if m.message_id in in_turn]
+        cut_index = next((i for i, m in enumerate(turn)
+                          if m.message_id == message_id and m.role == "assistant"), None)
+        if cut_index is None:
+            print(f"   ⚠️  Edit ignored: message {message_id} is not in the turn")
+            return False
+
+        target = turn[cut_index]
+        full = target.content if isinstance(target.content, str) else target.extract_text()
+        if not full.startswith(heard_text):
+            # Tolerate trailing whitespace differences (e.g. a UI trimming text)
+            if full.startswith(heard_text.rstrip()):
+                heard_text = heard_text.rstrip()
+            else:
+                print(f"   ⚠️  Edit ignored: not a prefix of message {message_id}")
+                return False
+
+        changed = False
+        if heard_text != full:
+            target.content = heard_text
+            target.interrupted = True
+            changed = True
+
+        dropped = set()
+        for msg in turn[cut_index + 1:]:
+            if msg.role != "assistant":
+                continue
+            if msg.tool_calls:
+                if msg.content:
+                    msg.content = ""
+                    changed = True
+            else:
+                dropped.add(id(msg))
+        if dropped:
+            self.conversation_history = [m for m in self.conversation_history if id(m) not in dropped]
+            changed = True
+        return changed
+
+    def run_turn(self, turn: 'TurnState', tool_manager: Optional[ToolManager] = None,
+                 streaming: bool = False, cancel_token: Optional['CancelToken'] = None):
+        """
+        Run one turn's LLM ⇄ tool loop, staging its messages in ``turn``.
+
+        Runs on a turn worker thread. It never touches conversation_history:
+        each LLM call sees turn.context() (the history snapshot plus this
+        turn so far), and the engine commits the staged messages when the
+        turn ends. The opening message is already staged by the caller.
+
+        Yields ResponseEvent objects as the turn progresses:
+        - ThinkingChunk / ContentChunk: model output (ContentChunk carries the
+          message_id of the HistoryMessage it belongs to)
+        - ToolExecuting / ToolResult: around each tool call
+        - Continuation: querying the LLM again after tools
+        - Complete: the turn finished normally
+
+        Cancellation is checked between events. A cancelled turn returns
+        without yielding Complete; closing the LLM generator closes its HTTP
+        response. A tool that has started is always allowed to finish.
+
+        Args:
+            turn: TurnState to stage messages in
             tool_manager: Optional ToolManager instance for tool execution
             streaming: If True, streams content chunks. If False, yields complete responses.
-            images: Optional list of image dicts for vision queries
-            source: Optional input source tag (e.g. 'VAD', 'TEXT') shown to the model
-            role: "user" for user input, or "system" for a platform notification
-                  (e.g. a self-wake firing) that the model should respond to
-
-        Yields:
-            ResponseEvent subclasses
+            cancel_token: Optional CancelToken to stop the loop early
         """
+        def cancelled() -> bool:
+            return cancel_token is not None and cancel_token.cancelled
+
+        scope = _chat_cancel.set(cancel_token)
+        message_id = None
         try:
             tools = None
             if tool_manager and config.tools.enable_tools:
                 tools = tool_manager.get_openai_tools()
 
-            # Add the turn's opening message once at the start
-            if user_message or images:
-                self.add_message(role, user_message, images=images, source=source)
-
             # Keep looping until we get a final text response (no more tool calls)
-            while True:
+            while not cancelled():
+                message_id = new_message_id()
                 accumulated_content = ""
 
-                # Query from history only — the user message is already in it,
-                # and history serialization applies images and source tags.
-                for event in self.llm_interface.query(
-                    None,
-                    self.conversation_history,
-                    tools,
-                    streaming=streaming
-                ):
-                    # Handle different event types
-                    if isinstance(event, ThinkingChunk):
-                        # Pass through thinking chunks to caller
-                        yield event
+                stream = self.llm_interface.query(None, turn.context(), tools, streaming=streaming)
+                try:
+                    for event in stream:
+                        if cancelled():
+                            return
 
-                    elif isinstance(event, ContentChunk):
-                        accumulated_content += event.content
+                        if isinstance(event, ThinkingChunk):
+                            yield event
 
-                        # Pass through content chunks
-                        yield event
+                        elif isinstance(event, ContentChunk):
+                            event.message_id = message_id
+                            accumulated_content += event.content
+                            turn.stream_text(message_id, event.content)
+                            yield event
 
-                    elif isinstance(event, Complete):
-                        # Conversation turn complete - add assistant message if we have content
-                        if accumulated_content:
-                            self.add_message("assistant", accumulated_content)
-                        yield event
-                        return  # Exit generator
+                        elif isinstance(event, Complete):
+                            turn.complete_text(message_id, accumulated_content)
+                            yield event
+                            return
 
-                    elif isinstance(event, ToolCallsRequested):
-                        # Check if we should speak pre-tool dialogue
-                        first_tool_name = event.tool_calls[0]['function']['name']
-                        should_speak_pre_tool = tool_manager.get_tool_pre_tool_speak(first_tool_name)
+                        elif isinstance(event, ToolCallsRequested):
+                            # Check if we should speak pre-tool dialogue
+                            first_tool_name = event.tool_calls[0]['function']['name']
+                            should_speak_pre_tool = tool_manager.get_tool_pre_tool_speak(first_tool_name)
 
-                        if event.pre_tool_content:
-                            if streaming:
-                                # Streaming: pre-tool chunks were already yielded with is_final=False
-                                # Flush the buffer by sending an empty chunk with is_final=True
-                                # This must happen regardless of should_speak_pre_tool since
-                                # the chunks were already streamed to the console output plugin
-                                # which needs is_final to release its print lock.
-                                yield ContentChunk(content="", is_final=True)
-                            elif should_speak_pre_tool:
-                                # Non-streaming: pre-tool content wasn't yielded yet, yield it now
-                                yield ContentChunk(content=event.pre_tool_content, is_final=True)
+                            if event.pre_tool_content:
+                                if streaming:
+                                    # Streaming: pre-tool chunks were already yielded with is_final=False
+                                    # Flush the buffer by sending an empty chunk with is_final=True
+                                    # This must happen regardless of should_speak_pre_tool since
+                                    # the chunks were already streamed to the console output plugin
+                                    # which needs is_final to release its print lock.
+                                    yield ContentChunk(content="", is_final=True, message_id=message_id)
+                                elif should_speak_pre_tool:
+                                    # Non-streaming: pre-tool content wasn't yielded yet, yield it now
+                                    yield ContentChunk(content=event.pre_tool_content, is_final=True,
+                                                       message_id=message_id)
 
-                            if not should_speak_pre_tool:
-                                print(f"   🎭 Pre-tool dialogue (suppressed): \"{event.pre_tool_content}\"")
+                                if not should_speak_pre_tool:
+                                    print(f"   🎭 Pre-tool dialogue (suppressed): \"{event.pre_tool_content}\"")
 
-                        # Handle tool call chain
-                        yield from self._handle_tool_calls(
-                            event.tool_calls,
-                            event.pre_tool_content,
-                            tool_manager,
-                        )
+                            # Record the pre-tool text even when it isn't spoken: the
+                            # pre_tool_speak setting only controls speech, not memory.
+                            turn.complete_tool_calls(message_id, event.pre_tool_content, event.tool_calls)
 
-                        # Signal continuation
-                        yield Continuation()
+                            finished = yield from self._run_tools(turn, event.tool_calls, tool_manager)
+                            if not finished:
+                                return
 
-                        break  # Exit inner loop, continue outer while loop
+                            # Signal continuation
+                            yield Continuation()
+
+                            break  # Exit inner loop, continue outer while loop
+                finally:
+                    stream.close()
 
         except Exception as e:
+            if cancelled():
+                return  # Abandoned worker; nobody is listening
             print(f"   ❌ Query error: {e}")
             import traceback
             traceback.print_exc()
@@ -824,45 +967,34 @@ class ConversationManager:
             # buffer prematurely, causing Complete() to emit a second empty message.
             yield ContentChunk(
                 content="I'm having trouble processing your request right now.",
-                is_final=False
+                is_final=False,
+                message_id=message_id,
             )
             yield Complete()
             return  # Exit generator to prevent infinite retry loop
+        finally:
+            _chat_cancel.reset(scope)
 
-    def _handle_tool_calls(self, tool_calls: List[Dict], pre_tool_content: Optional[str],
-                          tool_manager: ToolManager):
+    def _run_tools(self, turn: 'TurnState', tool_calls: List[Dict], tool_manager: ToolManager):
         """
-        Execute a batch of tool calls and yield events.
+        Execute a batch of tool calls, staging each result in ``turn``.
 
-        Shared logic for tool execution - used by both streaming and non-streaming paths.
-
-        Args:
-            tool_calls: List of tool calls to execute
-            pre_tool_content: Optional text content before tool calls
-            tool_manager: ToolManager instance
-
-        Yields:
-            ToolExecuting and ToolResult events
+        Yields ToolExecuting and ToolResult events. Returns True if every
+        call ran and the turn should continue, False if it was cancelled.
         """
-        # Always record pre-tool text so history matches what the model
-        # actually generated (Anthropic continuations can hang or fail
-        # otherwise). The pre_tool_speak setting only controls whether that
-        # text is spoken, not whether the model remembers saying it.
-        self.conversation_history.append(HistoryMessage(
-            role="assistant",
-            content=pre_tool_content or "",
-            tool_calls=tool_calls,
-        ))
-
-        # Execute each tool
         for tool_call in tool_calls:
             function_name = tool_call['function']['name']
             function_args = tool_call['function']['arguments']
+            tool_call_id = tool_call.get('id', '')
+
+            # Once claimed, the tool runs to completion even if the turn is
+            # cancelled meanwhile: its side effects happen either way, so
+            # history must record its real result.
+            if not turn.begin_tool(tool_call_id):
+                return False
 
             print(f"   🔧 Tool detected: {function_name}")
             print(f"   📋 Arguments: {function_args}")
-
-            tool_call_id = tool_call.get('id', '')
 
             # Notify execution start
             yield ToolExecuting(
@@ -875,8 +1007,7 @@ class ConversationManager:
             tool_result = tool_manager.execute_tool(function_name, function_args)
             print(f"   🔧 Tool result: {tool_result.response}")
 
-            # Add to history
-            self.conversation_history.append(HistoryMessage(
+            keep_going = turn.end_tool(HistoryMessage(
                 role="tool",
                 content=tool_result.response if tool_result.success else f"Error: {tool_result.response}",
                 tool_call_id=tool_call_id,
@@ -889,6 +1020,11 @@ class ConversationManager:
                 success=tool_result.success,
                 tool_call_id=tool_call_id,
             )
+
+            if not keep_going:
+                return False
+
+        return True
 
     def undo_last_turn(self) -> bool:
         """

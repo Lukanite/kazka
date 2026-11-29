@@ -3,9 +3,14 @@ Core Assistant Engine with request queue architecture.
 
 The engine coordinates all components via a thread-safe request queue,
 eliminating the need for locks and enabling clean plugin separation.
+
+LLM inference and tool execution run on a per-turn worker thread (see
+core/turn.py) so the engine thread stays responsive while a reply is being
+generated, and a turn can be cancelled mid-flight.
 """
 
-from typing import Dict, Any, Optional, Callable
+from collections import deque
+from typing import Deque, Dict, Any, Optional, Callable
 from queue import Queue, Empty
 import threading
 import time
@@ -19,14 +24,37 @@ from core.requests import (
     ShutdownRequest,
     SleepRequest,
     ResetRequest,
-    UndoTurnRequest
+    UndoTurnRequest,
+    CancelTurnRequest,
+    TurnEventRequest,
+    TurnFinishedRequest,
+    TurnEditRequest,
+    EditDeadlineRequest,
 )
-from core.llm_interface import LLMInterface, ConversationManager
+from core.llm_interface import (
+    LLMInterface, ConversationManager,
+    ContentChunk, ThinkingChunk, Complete, ToolExecuting, ToolResult,
+)
+from core.turn import (
+    ActiveTurn, TurnState, new_id,
+    TurnEdit, TurnRecord, PendingEdits, EDIT_DEFERRED, choose_cut,
+)
 from core.tool_manager import ToolManager
 from core.memory_manager import MemoryManager
 from core.config import config
 
 from core.anthropic_llm_interface import AnthropicLLMInterface
+
+
+# How long a cancelled turn waits for a tool that is mid-execution before
+# committing without its result. Tools are normally quick; this only bounds
+# a hung one.
+TOOL_CANCEL_GRACE_SECONDS = 10.0
+
+# How long to wait for output plugins to report where the user stopped
+# perceiving a cancelled turn (see core/turn.py, "Edits") before the next
+# input goes ahead without their report.
+EDIT_REPORT_TIMEOUT_SECONDS = 2.0
 
 
 class AssistantEngine:
@@ -37,6 +65,10 @@ class AssistantEngine:
     - All public methods submit requests to queue (thread-safe)
     - Engine loop processes requests sequentially (single-threaded execution)
     - No locks needed - queue handles synchronization
+    - Turns (LLM + tools) run on a worker thread that stages its messages in
+      a TurnState; the engine commits them to history when the turn ends.
+      Requests that touch the conversation wait for the active turn (see
+      EngineRequest.waits_for_turn).
     """
 
     def __init__(self, engine_config=None):
@@ -80,6 +112,22 @@ class AssistantEngine:
         self.running = False
         self.engine_thread: Optional[threading.Thread] = None
 
+        # Turn state (only accessed by engine thread)
+        self._turn: Optional[ActiveTurn] = None
+        # Requests held back until the active turn ends. Requests that cancel
+        # the turn (shutdown, reset, ...) go in the priority lane so they run
+        # before inputs that were queued behind the cancelled turn.
+        self._deferred: Deque[EngineRequest] = deque()
+        self._deferred_priority: Deque[EngineRequest] = deque()
+        # The most recent turn, so a cancel can still stop outputs presenting
+        # a turn that already finished generating (TTS lag), and edits can
+        # rewrite it.
+        self._last_turn: Optional[TurnRecord] = None
+        # Edits collected for a cancelled turn, applied before the next
+        # request that touches history. Inputs wait until every output that
+        # deferred its report has reported (or EDIT_REPORT_TIMEOUT_SECONDS).
+        self._pending_edits: Optional[PendingEdits] = None
+
         # Print lock for synchronized console output
         # Used to prevent interleaving when streaming output
         self._print_lock = threading.Lock()
@@ -103,6 +151,37 @@ class AssistantEngine:
 
         request = ProcessInputRequest(text=text, metadata=metadata, images=images or [])
         self.request_queue.put(request)
+
+    def cancel_turn(self, reason: str = ""):
+        """
+        Cancel the turn in progress (async).
+        Thread-safe - can be called from any thread.
+
+        Stops the LLM, lets a running tool finish, tells output plugins to
+        stop presenting the turn, and commits what it produced so far. If no
+        turn is generating, outputs are still told to stop presenting the
+        last one.
+
+        Args:
+            reason: Short description for logs (e.g. "keyboard", "barge-in")
+        """
+        self.request_queue.put(CancelTurnRequest(reason=reason))
+
+    def report_turn_edit(self, turn_id: str, reporter: str, edit: Optional[TurnEdit]):
+        """
+        Report where the user stopped perceiving a cancelled turn (async).
+        Thread-safe - can be called from any thread.
+
+        For output plugins whose on_cancel() returned EDIT_DEFERRED. Each such
+        plugin must call this exactly once per cancel.
+
+        Args:
+            turn_id: The cancelled turn
+            reporter: The reporting plugin's name
+            edit: Where the user stopped, or None if they got everything this
+                  plugin was given
+        """
+        self.request_queue.put(TurnEditRequest(turn_id=turn_id, reporter=reporter, edit=edit))
 
     def undo_turn(self):
         """
@@ -290,8 +369,9 @@ class AssistantEngine:
                     # Timeout is normal - just continue loop
                     continue
 
-                # Execute request
+                # Execute request, then anything it unblocked
                 self._execute_request(request)
+                self._drain_deferred()
 
             except Exception as e:
                 if self.running:  # Only log if not shutting down
@@ -308,6 +388,24 @@ class AssistantEngine:
         Args:
             request: The request to execute
         """
+        if request.cancels_turn and (self._turn is not None or self._pending_edits is None):
+            # Generation can finish long before playback. Stop presentation
+            # before reset/undo discard the record that identifies its output.
+            self._cancel_turn_internal(type(request).__name__)
+        if request.waits_for_turn and self._turn is not None:
+            lane = self._deferred_priority if request.cancels_turn else self._deferred
+            lane.append(request)
+            return
+
+        if request.waits_for_turn:
+            pending = self._pending_edits
+            if pending is not None and not pending.ready and not request.cancels_turn:
+                # Still waiting for outputs to say where the user stopped
+                self._deferred.append(request)
+                return
+            # History is about to be read or changed: settle the last turn first
+            self._resolve_edits(self._take_user_edit(request))
+
         try:
             # Execute the request
             result = request.execute(self)
@@ -379,13 +477,19 @@ class AssistantEngine:
             traceback.print_exc()
             return None
 
-    def _process_input_internal(self, text: str, metadata: Dict, images: Optional[list] = None,
-                                role: str = "user"):
-        """
-        Process user input through LLM (internal - called by engine thread only).
+    # =========================================================================
+    # Turns (engine thread side; the LLM/tool loop runs on a turn worker)
+    # =========================================================================
 
-        Queries the LLM with conversation context and tool support.
-        Supports both streaming and non-streaming modes based on config.
+    def _start_turn(self, text: str, metadata: Dict, images: Optional[list] = None,
+                    role: str = "user"):
+        """
+        Start a turn: stage the opening message and hand the LLM ⇄ tool loop
+        to a worker thread. Returns immediately.
+
+        The worker posts each ResponseEvent back as a TurnEventRequest (so all
+        output still happens on the engine thread) and a TurnFinishedRequest
+        when it exits. History is committed in _finish_turn.
 
         Args:
             text: User input text, or the notification text for system turns
@@ -394,96 +498,291 @@ class AssistantEngine:
             role: "user" for user input, "system" for platform notifications
                   such as a self-wake firing
         """
+        turn_id = new_id()[:8]
+        metadata = {**metadata, 'turn_id': turn_id}
+        streaming = getattr(config.network, 'enable_streaming', False)
+
         # Notify service plugins that an interaction is starting
         self._notify_service_plugins("on_interaction_start", text, metadata, images)
 
         try:
-            # Check if streaming is enabled
-            use_streaming = getattr(config.network, 'enable_streaming', False)
-
-            if use_streaming:
-                self._process_input_streaming(text, metadata, images, role)
-            else:
-                self._process_input_non_streaming(text, metadata, images, role)
-
+            opening = None
+            if text or images:
+                opening = self.conversation_manager.build_message(
+                    role, text, images=images, source=metadata.get('source'))
+            state = TurnState(turn_id, self.conversation_manager.conversation_history, opening)
+            turn = ActiveTurn(turn_id=turn_id, state=state, metadata=metadata, streaming=streaming)
+            turn.thread = threading.Thread(target=self._turn_worker, args=(turn,),
+                                           daemon=True, name=f"Turn-{turn_id}")
+            self._turn = turn
+            self._last_turn = TurnRecord(turn_id=turn_id, metadata=metadata, broadcast=turn.broadcast)
+            turn.thread.start()
         except Exception as e:
-            print(f"❌ LLM query error: {e}")
+            print(f"❌ Failed to start turn: {e}")
             import traceback
             traceback.print_exc()
+            self._turn = None
             self._broadcast_output_internal(
                 "I'm having trouble processing your request right now.",
                 metadata
             )
-        finally:
-            # Always close the interaction, even on error, so service plugins
-            # (e.g. the sleep watchdog's idle timer) don't stay paused.
             self._notify_service_plugins("on_interaction_end")
 
-    def _process_input_non_streaming(self, text: str, metadata: Dict, images: Optional[list] = None,
-                                      role: str = "user"):
+    def _turn_worker(self, turn: ActiveTurn):
+        """Turn worker thread body: run the loop, forward its events to the engine."""
+        try:
+            for event in self.conversation_manager.run_turn(
+                    turn.state, self.tool_manager, streaming=turn.streaming,
+                    cancel_token=turn.token):
+                self.request_queue.put(TurnEventRequest(turn_id=turn.turn_id, event=event))
+        except Exception as e:
+            print(f"❌ Turn worker error: {e}")
+            import traceback
+            traceback.print_exc()
+        finally:
+            self.request_queue.put(TurnFinishedRequest(turn_id=turn.turn_id))
+
+    def _handle_turn_event(self, turn_id: str, event):
         """
-        Process input with non-streaming LLM responses (original behavior).
+        Broadcast one event from a turn worker to output plugins.
 
-        Args:
-            text: User input text
-            metadata: Input metadata
-            images: Optional list of image dicts for vision queries
-            role: Role of the turn's opening message ("user" or "system")
+        Events from a turn that is no longer active (committed, or abandoned
+        after cancel) are dropped. After a cancel, only tool results still go
+        out: the tool really ran, so UIs showing the call should see how it
+        ended.
         """
-        from core.llm_interface import ContentChunk, ThinkingChunk, ToolExecuting, ToolResult
+        turn = self._turn
+        if turn is None or turn.turn_id != turn_id:
+            return
+        if turn.token.cancelled and not isinstance(event, ToolResult):
+            return
 
-        # Query LLM with tools (yields ResponseEvent objects)
-        for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=False, images=images,
-                                                                source=metadata.get('source'), role=role):
-            # Broadcast thinking events unconditionally, plugins decide
-            if isinstance(event, ThinkingChunk) and event.content:
-                thinking_metadata = {**metadata, 'is_thinking': True}
-                self._broadcast_output_internal(event.content, thinking_metadata)
-            # Only broadcast ContentChunk events with actual content
-            elif isinstance(event, ContentChunk) and event.content:
-                self._broadcast_output_internal(event.content, metadata)
-            elif isinstance(event, ToolExecuting):
-                self._broadcast_tool_call_internal(event, metadata)
-            elif isinstance(event, ToolResult):
-                self._broadcast_tool_result_internal(event, metadata)
+        metadata = turn.metadata
 
-
-    def _process_input_streaming(self, text: str, metadata: Dict, images: Optional[list] = None,
-                                  role: str = "user"):
-        """
-        Process input with streaming LLM responses for real-time output.
-
-        Args:
-            text: User input text
-            metadata: Input metadata
-            images: Optional list of image dicts for vision queries
-            role: Role of the turn's opening message ("user" or "system")
-        """
-        from core.llm_interface import ContentChunk, ThinkingChunk, Complete, ToolExecuting, ToolResult
-
-        # Query LLM with streaming (yields ResponseEvent objects)
-        for event in self.conversation_manager.query_with_tools(text, self.tool_manager, streaming=True, images=images,
-                                                                source=metadata.get('source'), role=role):
-            # Process ThinkingChunk events - broadcast unconditionally, plugins decide
-            if isinstance(event, ThinkingChunk):
-                thinking_metadata = {**metadata, 'is_thinking': True}
+        if isinstance(event, ThinkingChunk):
+            if not event.content:
+                return
+            thinking_metadata = {**metadata, 'is_thinking': True}
+            if turn.streaming:
                 self._broadcast_output_chunk_internal(event.content, thinking_metadata, is_final=False)
+            else:
+                # Broadcast thinking events unconditionally, plugins decide
+                self._broadcast_output_internal(event.content, thinking_metadata)
 
-            # Process ContentChunk events
-            elif isinstance(event, ContentChunk):
-                self._broadcast_output_chunk_internal(event.content, metadata, event.is_final)
+        elif isinstance(event, ContentChunk):
+            if event.content and event.message_id:
+                turn.broadcast[event.message_id] = turn.broadcast.get(event.message_id, "") + event.content
+            chunk_metadata = {**metadata, 'message_id': event.message_id}
+            if turn.streaming:
+                self._broadcast_output_chunk_internal(event.content, chunk_metadata, event.is_final)
+            elif event.content:
+                # Only broadcast ContentChunk events with actual content
+                self._broadcast_output_internal(event.content, chunk_metadata)
 
-            elif isinstance(event, ToolExecuting):
-                self._broadcast_tool_call_internal(event, metadata)
+        elif isinstance(event, ToolExecuting):
+            self._broadcast_tool_call_internal(event, metadata)
 
-            elif isinstance(event, ToolResult):
-                self._broadcast_tool_result_internal(event, metadata)
+        elif isinstance(event, ToolResult):
+            self._broadcast_tool_result_internal(event, metadata)
 
-            # Process Complete event - flush any buffered output
-            elif isinstance(event, Complete):
-                # Send empty chunk with is_final=True to close out any streaming buffers
-                self._broadcast_output_chunk_internal("", metadata, is_final=True)
+        elif isinstance(event, Complete) and turn.streaming:
+            # Send empty chunk with is_final=True to close out any streaming buffers
+            self._broadcast_output_chunk_internal("", metadata, is_final=True)
 
+    def _finish_turn(self, turn_id: str):
+        """
+        Seal the active turn and commit its messages to history.
+
+        Called when the worker exits, when a cancel finds no tool running,
+        or when a cancelled turn's tool grace period runs out. Stale calls
+        for a turn that's already committed are ignored.
+        """
+        turn = self._turn
+        if turn is None or turn.turn_id != turn_id:
+            return
+
+        if turn.grace_timer is not None:
+            turn.grace_timer.cancel()
+
+        messages = turn.state.seal()
+        self.conversation_manager.commit(messages)
+        self._turn = None
+
+        record = self._last_turn
+        if record is not None and record.turn_id == turn_id:
+            record.message_ids = [m.message_id for m in messages]
+            record.assistant_ids = [m.message_id for m in messages if m.role == "assistant"]
+            record.cancelled = turn.token.cancelled
+
+        if turn.token.cancelled:
+            print(f"⏹️  Turn {turn_id} cancelled ({turn.token.reason or 'no reason'}); "
+                  f"kept {len(messages)} message(s)")
+
+        # Always close the interaction, even on error or cancel, so service
+        # plugins (e.g. the sleep watchdog's idle timer) don't stay paused.
+        self._notify_service_plugins("on_interaction_end")
+
+    def _cancel_turn_internal(self, reason: str = "") -> bool:
+        """
+        Cancel the active turn (engine thread only).
+
+        Stops outputs immediately. The turn is committed right away unless a
+        tool is mid-execution; then it is committed when the tool returns, or
+        after TOOL_CANCEL_GRACE_SECONDS at the latest.
+
+        Returns:
+            True if no turn is active anymore, False if one is still winding down.
+        """
+        turn = self._turn
+        if turn is None:
+            # Nothing generating, but outputs may still be presenting the
+            # last turn (TTS speaks far slower than the LLM writes).
+            if self._last_turn is not None:
+                self._notify_outputs_cancel(self._last_turn.turn_id, self._last_turn.metadata)
+            return True
+
+        if not turn.token.cancelled:
+            turn.token.cancel(reason)
+            # Outputs first, so the console closes its open line before we log
+            self._notify_outputs_cancel(turn.turn_id, turn.metadata)
+            print(f"⏹️  Cancelling turn {turn.turn_id}" + (f" ({reason})" if reason else ""))
+
+        if turn.state.request_cancel():
+            self._finish_turn(turn.turn_id)
+            return True
+
+        if turn.grace_timer is None:
+            print(f"   ⏳ Waiting for a running tool to finish before ending turn {turn.turn_id}")
+            timer = threading.Timer(
+                TOOL_CANCEL_GRACE_SECONDS,
+                lambda: self.request_queue.put(TurnFinishedRequest(turn_id=turn.turn_id)),
+            )
+            timer.daemon = True
+            turn.grace_timer = timer
+            timer.start()
+        return False
+
+    def _notify_outputs_cancel(self, turn_id: str, metadata: Dict):
+        """
+        Tell output plugins that handled a turn to stop presenting it, and
+        start collecting their edits (where the user stopped perceiving it).
+        """
+        pending = self._pending_edits
+        if pending is None or pending.turn_id != turn_id:
+            pending = PendingEdits(turn_id=turn_id)
+            self._pending_edits = pending
+
+        for name, plugin in self.output_plugins.items():
+            try:
+                if not plugin.should_handle(metadata):
+                    continue
+                result = plugin.on_cancel(turn_id, metadata)
+            except Exception as e:
+                print(f"⚠️  Error cancelling output {plugin.name}: {e}")
+                continue
+            if result is EDIT_DEFERRED:
+                pending.awaiting.add(name)
+            elif isinstance(result, TurnEdit):
+                pending.edits.append(TurnEdit(result.message_id, result.heard_text,
+                                              result.kind, reporter=name))
+
+        if pending.awaiting and pending.timer is None:
+            timer = threading.Timer(
+                EDIT_REPORT_TIMEOUT_SECONDS,
+                lambda: self.request_queue.put(EditDeadlineRequest(turn_id=turn_id)),
+            )
+            timer.daemon = True
+            pending.timer = timer
+            timer.start()
+
+    def _record_turn_edit(self, turn_id: str, reporter: str, edit: Optional[TurnEdit]):
+        """Store an edit reported by an output plugin that deferred its report."""
+        pending = self._pending_edits
+        if pending is None or pending.turn_id != turn_id or reporter not in pending.awaiting:
+            return  # Late report (deadline passed, or already resolved)
+        pending.awaiting.discard(reporter)
+        if isinstance(edit, TurnEdit):
+            pending.edits.append(TurnEdit(edit.message_id, edit.heard_text, edit.kind, reporter=reporter))
+        if pending.ready and pending.timer is not None:
+            pending.timer.cancel()
+
+    def _edit_deadline(self, turn_id: str):
+        """Give up waiting for edit reports; the next input proceeds without them."""
+        pending = self._pending_edits
+        if pending is None or pending.turn_id != turn_id or pending.ready:
+            return
+        print(f"   ⚠️  No edit report from {', '.join(sorted(pending.awaiting))} "
+              f"for turn {turn_id}; continuing without it")
+        pending.awaiting.clear()
+
+    def _take_user_edit(self, request: EngineRequest) -> Optional[TurnEdit]:
+        """Pull a user-marked edit (e.g. from the web UI) off an input request."""
+        if not isinstance(request, ProcessInputRequest):
+            return None
+        raw = request.metadata.pop('edit', None)
+        if (isinstance(raw, dict) and isinstance(raw.get('message_id'), str)
+                and isinstance(raw.get('heard_text'), str)):
+            return TurnEdit(raw['message_id'], raw['heard_text'], kind="user_marked",
+                            reporter=request.metadata.get('plugin', ''))
+        return None
+
+    def _resolve_edits(self, user_edit: Optional[TurnEdit] = None):
+        """
+        Apply the winning edit to the last turn (see core/turn.py, "Edits").
+
+        Runs before any request that reads or changes history, so the
+        rewrite always lands before the conversation moves on.
+        """
+        pending = self._pending_edits
+        self._pending_edits = None
+        if pending is not None and pending.timer is not None:
+            pending.timer.cancel()
+
+        record = self._last_turn
+        if record is None or not record.message_ids:
+            return
+        edits = pending.edits if pending is not None and pending.turn_id == record.turn_id else []
+        if not edits and user_edit is None and not record.cancelled:
+            return
+
+        cut = choose_cut(record, edits, user_edit)
+        # Settled: later requests leave this turn alone (a later cancel of it,
+        # e.g. TTS still speaking, can still report new edits).
+        record.cancelled = False
+        if cut is None:
+            return
+        if self.conversation_manager.apply_cut(record.message_ids, cut.message_id, cut.heard_text):
+            heard = cut.heard_text if len(cut.heard_text) <= 60 else "…" + cut.heard_text[-60:]
+            print(f"   ✂️  Turn {record.turn_id} rewritten to what the user got "
+                  f"(from {cut.reporter or cut.kind}): \"{heard}\"")
+            # The record now describes the rewritten turn
+            remaining = {m.message_id for m in self.conversation_manager.conversation_history}
+            record.message_ids = [i for i in record.message_ids if i in remaining]
+            record.assistant_ids = [i for i in record.assistant_ids if i in remaining]
+
+            for plugin in self.output_plugins.values():
+                try:
+                    if plugin.should_handle(record.metadata):
+                        plugin.on_turn_edited(record.turn_id, cut.message_id, cut.heard_text)
+                except Exception as e:
+                    print(f"⚠️  Error notifying output {plugin.name} of edit: {e}")
+
+    def _drain_deferred(self):
+        """
+        Run requests that were held back, until one starts another turn.
+
+        Priority requests (shutdown, reset, ...) only wait for the turn; inputs
+        also wait for outputs to report edits for a cancelled turn.
+        """
+        while self.running and self._turn is None:
+            pending = self._pending_edits
+            if self._deferred_priority:
+                request = self._deferred_priority.popleft()
+            elif self._deferred and (pending is None or pending.ready):
+                request = self._deferred.popleft()
+            else:
+                break
+            self._execute_request(request)
 
     def _broadcast_output_internal(self, text: str, metadata: Dict):
         """
@@ -673,6 +972,7 @@ class AssistantEngine:
         """
         # Clear conversation history (the LLM message list)
         self.conversation_manager.clear_history()
+        self._last_turn = None
 
         # Reset system prompt to clean base (avoid double-injection)
         resume_history = self.memory_manager.get_resume_history(config.memory.resume_history_count)
@@ -702,6 +1002,7 @@ class AssistantEngine:
         if not removed:
             print("Nothing to undo.")
             return
+        self._last_turn = None
 
         print("Last turn undone.")
         self._notify_service_plugins("on_undo")
@@ -930,7 +1231,7 @@ class AssistantEngine:
         # platform event, not user input. Sharing the input path gives wakes
         # streaming, tool/thinking events and error handling for free, and
         # service plugins see on_interaction_start/end (source disambiguates).
-        self._process_input_internal(notice, wake_metadata, role="system")
+        self._start_turn(notice, wake_metadata, role="system")
 
     # =========================================================================
     # Status & Monitoring
@@ -946,6 +1247,8 @@ class AssistantEngine:
         status = {
             'running': self.running,
             'request_queue_size': self.request_queue.qsize(),
+            'active_turn': self._turn.turn_id if self._turn else None,
+            'deferred_requests': len(self._deferred) + len(self._deferred_priority),
             'input_plugins': list(self.input_plugins.keys()),
             'output_plugins': list(self.output_plugins.keys()),
             'endpoints': self._list_endpoints()

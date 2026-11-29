@@ -6,6 +6,7 @@ Provides text input mode via keyboard:
 - Type message and press Enter to send
 - Press 's' to trigger a sleep cycle (memory flush + reset)
 - Press 'r' to reset the conversation (discard session, no memory save)
+- Press 'c' to cancel the response in progress
 - Press 'q' for graceful shutdown
 
 Cross-platform support for Windows (msvcrt) and Unix (termios).
@@ -28,6 +29,7 @@ class TextInputPlugin(InputPlugin):
     - 's': Trigger a sleep cycle (memory flush + conversation reset)
     - 'r': Reset the conversation (discard session, no memory save)
     - 'u': Undo the last turn
+    - 'c': Cancel the response in progress (stops generation and speech)
     - 'q': Trigger graceful shutdown
     - 'p': Push-to-talk toggle (sends to voice plugin)
 
@@ -56,6 +58,7 @@ class TextInputPlugin(InputPlugin):
         self.debug_key = self.plugin_config.get('debug_key', 'd')
         self.sleep_key = self.plugin_config.get('sleep_key', 's')
         self.reset_key = self.plugin_config.get('reset_key', 'r')
+        self.cancel_key = self.plugin_config.get('cancel_key', 'c')
 
         # State
         self.running = False
@@ -72,6 +75,7 @@ class TextInputPlugin(InputPlugin):
         print(f"⌨️  Starting text input plugin...")
         print(f"   Keys: '{self.text_key}'=text input, '{self.undo_key}'=undo last, "
               f"'{self.sleep_key}'=sleep cycle, '{self.reset_key}'=reset convo, "
+              f"'{self.cancel_key}'=cancel response, "
               f"'{self.ptt_key}'=PTT, '{self.quit_key}'=quit")
         self.running = True
 
@@ -178,6 +182,10 @@ class TextInputPlugin(InputPlugin):
                     print(f"\n'{self.reset_key}' pressed: resetting conversation")
                     self.engine.reset_conversation()
 
+                elif ch == self.cancel_key:
+                    print(f"\n'{self.cancel_key}' pressed: cancelling response")
+                    self.engine.cancel_turn("keyboard")
+
                 elif ch == self.text_key:
                     self._handle_text_input_windows()
 
@@ -269,6 +277,10 @@ class TextInputPlugin(InputPlugin):
                     elif ch == self.reset_key:
                         print(f"\n'{self.reset_key}' pressed: resetting conversation")
                         self.engine.reset_conversation()
+
+                    elif ch == self.cancel_key:
+                        print(f"\n'{self.cancel_key}' pressed: cancelling response")
+                        self.engine.cancel_turn("keyboard")
 
                     elif ch == self.text_key:
                         self._handle_text_input_unix(fd, old_settings)
