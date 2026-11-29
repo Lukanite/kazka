@@ -377,12 +377,7 @@ class AnthropicLLMInterface(LLMInterface):
         headers = self._build_headers()
 
         try:
-            with requests.post(
-                self.api_url,
-                json=payload,
-                headers=headers,
-                stream=True,
-            ) as response:
+            with self._chat_response(self.api_url, payload, headers) as response:
                 response.raise_for_status()
 
                 accumulated_content = ""

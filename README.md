@@ -441,11 +441,16 @@ broadcasts while the model is generating.
 - **Requests that touch the conversation wait for the active turn.** A new
   input or wake is queued until the turn ends. Shutdown, sleep, reset and undo
   cancel the turn first, then run before any queued inputs.
-- **`engine.cancel_turn(reason)` stops a turn.** It closes the LLM stream,
+- **`engine.cancel_turn(reason)` stops a turn.** It stops forwarding LLM events immediately,
   lets a running tool finish (for up to 10 s), and keeps what was generated:
   partial text is stored as an assistant message with `interrupted=True`. If
   nothing is generating, outputs are still told to stop presenting the last
-  turn, so TTS that's still speaking goes quiet. These trigger it:
+  turn, so TTS that's still speaking goes quiet. Once LLM response headers arrive,
+  Stop interrupts a blocked body read on Linux (including the Pi, with any
+  urllib3 from 1.26). On Windows, an abandoned request lingers in the
+  background until the read timeout. Before headers arrive, the connection
+  timeout is 10 seconds and the read inactivity timeout is
+  `network.read_timeout_seconds` (default 120). These trigger it:
   - **Voice barge-in:** saying the wake word (once verified), a button press,
     or starting push-to-talk while Kazka is talking. Turn this off with
     `[wake_word] barge_in = false`. Ordinary speech without the wake word

@@ -23,7 +23,7 @@ Ownership rules:
 import threading
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from core.llm_interface import HistoryMessage
 
@@ -46,11 +46,31 @@ class CancelToken:
     def __init__(self):
         self._event = threading.Event()
         self.reason = ""
+        self._lock = threading.Lock()
+        self._interrupt: Optional[Callable[[], None]] = None
 
     def cancel(self, reason: str = ""):
-        if not self._event.is_set():
-            self.reason = reason
-            self._event.set()
+        with self._lock:
+            if not self._event.is_set():
+                self.reason = reason
+                self._event.set()
+                if self._interrupt is not None:
+                    self._run_interrupt()
+
+    def set_interrupt(self, interrupt: Optional[Callable[[], None]]):
+        """Register the live response, including when cancel won the race."""
+        with self._lock:
+            self._interrupt = interrupt
+            if interrupt is not None and self._event.is_set():
+                self._run_interrupt()
+
+    def _run_interrupt(self):
+        # Cancelling must never fail: the engine still has outputs to stop,
+        # and the flag is already set, so the worker stops at its next check.
+        try:
+            self._interrupt()
+        except Exception as e:
+            print(f"   ⚠️  Could not interrupt the turn's LLM request: {e}")
 
     @property
     def cancelled(self) -> bool:

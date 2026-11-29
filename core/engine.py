@@ -388,15 +388,14 @@ class AssistantEngine:
         Args:
             request: The request to execute
         """
-        if self._turn is not None and request.waits_for_turn:
-            if request.cancels_turn:
-                self._cancel_turn_internal(type(request).__name__)
-            if self._turn is not None:
-                # Still running (cancel is waiting on a tool, or this request
-                # doesn't cancel): run it once the turn has been committed.
-                lane = self._deferred_priority if request.cancels_turn else self._deferred
-                lane.append(request)
-                return
+        if request.cancels_turn and (self._turn is not None or self._pending_edits is None):
+            # Generation can finish long before playback. Stop presentation
+            # before reset/undo discard the record that identifies its output.
+            self._cancel_turn_internal(type(request).__name__)
+        if request.waits_for_turn and self._turn is not None:
+            lane = self._deferred_priority if request.cancels_turn else self._deferred
+            lane.append(request)
+            return
 
         if request.waits_for_turn:
             pending = self._pending_edits

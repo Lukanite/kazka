@@ -91,7 +91,8 @@ class PiperTTS:
         process: subprocess.Popen,
         output_device_id: Optional[int] = None,
         target_sample_rate: int = 48000,
-        should_stop: StopCheck = None
+        should_stop: StopCheck = None,
+        begin_playback: Optional[Callable[[], bool]] = None,
     ):
         """
         Play the synthesized audio stream with resampling and stereo conversion.
@@ -136,6 +137,12 @@ class PiperTTS:
                     # Convert mono to stereo (prevents chipmunk/fast playback issues)
                     audio_stereo = np.column_stack((audio_resampled, audio_resampled))
 
+                    if begin_playback is not None:
+                        if not begin_playback():
+                            stream.abort()
+                            process.terminate()
+                            break
+                        begin_playback = None  # Only claim the first audio block
                     # Write to output stream
                     stream.write(audio_stereo)
 
@@ -181,7 +188,8 @@ class PiperTTS:
         text: str,
         output_device_id: Optional[int] = None,
         target_sample_rate: int = 48000,
-        should_stop: StopCheck = None
+        should_stop: StopCheck = None,
+        begin_playback: Optional[Callable[[], bool]] = None,
     ):
         """
         Complete text-to-speech pipeline: synthesize and play audio.
@@ -194,7 +202,7 @@ class PiperTTS:
         """
         try:
             process = self.synthesize(text)
-            self.play_audio_stream(process, output_device_id, target_sample_rate, should_stop)
+            self.play_audio_stream(process, output_device_id, target_sample_rate, should_stop, begin_playback)
         except Exception as e:
             print(f"   ❌ TTS Error: {e}")
 
@@ -300,7 +308,8 @@ class OpenAICompatibleTTS:
         source_sample_rate: int,
         output_device_id: Optional[int] = None,
         target_sample_rate: int = 48000,
-        should_stop: StopCheck = None
+        should_stop: StopCheck = None,
+        begin_playback: Optional[Callable[[], bool]] = None,
     ):
         """
         Play audio data with resampling and stereo conversion.
@@ -329,6 +338,8 @@ class OpenAICompatibleTTS:
             # Convert mono to stereo (prevents chipmunk/fast playback issues)
             audio_stereo = np.column_stack((audio_resampled, audio_resampled))
 
+            if begin_playback is not None and not begin_playback():
+                return 0.0
             # Play the audio
             sd.play(
                 audio_stereo,
@@ -389,7 +400,8 @@ class OpenAICompatibleTTS:
         text: str,
         output_device_id: Optional[int] = None,
         target_sample_rate: int = 48000,
-        should_stop: StopCheck = None
+        should_stop: StopCheck = None,
+        begin_playback: Optional[Callable[[], bool]] = None,
     ):
         """
         Complete text-to-speech pipeline: synthesize and play audio.
@@ -408,7 +420,7 @@ class OpenAICompatibleTTS:
             if should_stop and should_stop():
                 return 0.0  # Interrupted while synthesizing
             return self.play_audio_data(audio_data, sample_rate, output_device_id,
-                                        target_sample_rate, should_stop)
+                                        target_sample_rate, should_stop, begin_playback)
         except Exception as e:
             print(f"   ❌ TTS Error: {e}")
             return None
@@ -462,7 +474,8 @@ class TTSManager:
         """
         self._generation += 1
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, *, cancelled: StopCheck = None,
+              begin_playback: Optional[Callable[[], bool]] = None) -> None:
         """
         Speak text using TTS with intelligent fallback.
 
@@ -475,16 +488,21 @@ class TTSManager:
         generation = self._generation
 
         def should_stop() -> bool:
-            return self._generation != generation
+            return self._generation != generation or (cancelled is not None and cancelled())
 
         def finish(fraction: Optional[float]):
             self.last_completed = not should_stop()
             self.last_fraction = 1.0 if self.last_completed else fraction
 
+        if should_stop():
+            finish(0.0)
+            return
+
         # Try remote TTS first if available
         if self.remote_tts:
             try:
-                finish(self.remote_tts.speak(text, self.output_device_id, should_stop=should_stop))
+                finish(self.remote_tts.speak(text, self.output_device_id, should_stop=should_stop,
+                                             begin_playback=begin_playback))
                 return
             except Exception as e:
                 # Fallback to local TTS if remote fails
@@ -501,7 +519,8 @@ class TTSManager:
         # Use local TTS (either as primary or fallback)
         if self.local_tts:
             try:
-                self.local_tts.speak(text, self.output_device_id, should_stop=should_stop)
+                self.local_tts.speak(text, self.output_device_id, should_stop=should_stop,
+                                     begin_playback=begin_playback)
             except Exception as e:
                 print(f"   ❌ Local TTS failed: {e}")
             finish(None)  # Piper streams, so the played fraction is unknown

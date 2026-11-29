@@ -5,6 +5,7 @@ Uses QueuedOutputPlugin to preserve fragment ordering and prevent
 the engine thread from blocking on audio playback.
 """
 
+from dataclasses import dataclass, field
 import threading
 import time
 from typing import Dict, Any, Optional
@@ -17,6 +18,14 @@ from plugins.outputs.tts_formatter import format_for_tts, split_sentences
 # Speaking rate used to estimate progress when the TTS engine can't report
 # the fraction played (local Piper streams audio of unknown length).
 ESTIMATED_CHARS_PER_SECOND = 14.0
+
+
+@dataclass(eq=False)
+class SpeechItem:
+    turn_id: str
+    message_id: str
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    started_at: Optional[float] = None
 
 
 class TTSOutputPlugin(QueuedOutputPlugin):
@@ -53,11 +62,9 @@ class TTSOutputPlugin(QueuedOutputPlugin):
             ['VAD', 'PTT', 'BUTTON', 'WAKE_TIMER']  # Default: voice, button, and scheduled wakes
         )
 
-        # What the worker is speaking: (turn_id, message_id) — guarded by _speak_lock
         self._speak_lock = threading.Lock()
-        self._speaking: Optional[tuple] = None
-        # Turn whose edit report is owed once the current item stops
-        self._report_owed: Optional[str] = None
+        # Includes queued, dequeued and synthesizing items until playback ends.
+        self._pending_speech: list[SpeechItem] = []
 
     def start_internal(self):
         """Initialize TTS manager."""
@@ -71,42 +78,43 @@ class TTSOutputPlugin(QueuedOutputPlugin):
 
         print("✅ TTS output plugin ready")
 
+    def output(self, text: str, metadata: Dict[str, Any]):
+        if text and metadata.get('turn_id') and metadata.get('message_id'):
+            item = SpeechItem(metadata['turn_id'], metadata['message_id'])
+            with self._speak_lock:
+                self._pending_speech.append(item)
+            metadata = {**metadata, '_speech_item': item}
+        super().output(text, metadata)
+
     def _process_output(self, text: str, metadata: Dict[str, Any]):
-        """
-        Speak text fragment (runs in worker thread, can block).
+        item = metadata.get('_speech_item')
 
-        Args:
-            text: Response text/fragment to speak
-            metadata: Output metadata
-        """
-        # Format text for TTS (remove action descriptions, formatting, etc.)
-        tts_text = format_for_tts(text)
-
-        if not tts_text or not tts_text.strip():
-            return  # Skip empty text after formatting
-
-        turn_id = metadata.get('turn_id')
-        message_id = metadata.get('message_id')
-        with self._speak_lock:
-            self._speaking = (turn_id, message_id)
-        started = time.monotonic()
-        skipped = turn_id in self._cancelled_turns  # Cancelled after the worker dequeued it
+        def begin_playback():
+            with self._speak_lock:
+                if item.cancelled.is_set():
+                    return False
+                item.started_at = time.monotonic()
+                return True
 
         try:
-            if not skipped:
-                self._speak(tts_text)
+            tts_text = format_for_tts(text)
+            if tts_text.strip():
+                if item is None:
+                    self._speak(tts_text)
+                elif not item.cancelled.is_set():
+                    self._speak(tts_text, cancelled=item.cancelled.is_set,
+                                begin_playback=begin_playback)
         finally:
-            with self._speak_lock:
-                self._speaking = None
-                owed = turn_id is not None and self._report_owed == turn_id
-                if owed:
-                    self._report_owed = None
-            if owed:
-                heard = "" if skipped else self._heard_prefix(text, time.monotonic() - started)
-                edit = TurnEdit(message_id, heard) if message_id else None
-                self.engine.report_turn_edit(turn_id, self.name, edit)
+            if item is not None:
+                with self._speak_lock:
+                    if item in self._pending_speech:
+                        self._pending_speech.remove(item)
+                    report = item.cancelled.is_set() and item.started_at is not None
+                if report:
+                    heard = self._heard_prefix(text, time.monotonic() - item.started_at)
+                    self.engine.report_turn_edit(item.turn_id, self.name, TurnEdit(item.message_id, heard))
 
-    def _speak(self, tts_text: str):
+    def _speak(self, tts_text: str, **playback):
         """Speak one item, keeping the LED in step."""
         try:
             # Log what we're speaking (truncated for readability)
@@ -118,7 +126,7 @@ class TTSOutputPlugin(QueuedOutputPlugin):
                 self.engine.endpoint_send("led", "set_state", {'state': 'SPEAKING'})
 
             # Speak the text (blocks until done)
-            self.tts_manager.speak(tts_text)
+            self.tts_manager.speak(tts_text, **playback)
 
             # Restore LED to waiting state after speaking
             if self.engine.has_endpoint("led", "set_state"):
@@ -130,42 +138,25 @@ class TTSOutputPlugin(QueuedOutputPlugin):
             if self.engine.has_endpoint("led", "set_state"):
                 self.engine.endpoint_send("led", "set_state", {'state': 'WAITING'})
 
-    def interrupt_current(self):
-        """Stop the sentence being spoken right now (queued ones are dropped by the base class)."""
-        if self.tts_manager is not None:
-            self.tts_manager.interrupt()
-
     def on_cancel(self, turn_id: str, metadata: Dict[str, Any]):
-        """
-        Stop speaking the turn and report how far the user got.
-
-        If an item of the turn is being spoken, the report is deferred until
-        playback stops. Otherwise the user heard nothing past the first item
-        that was waiting (queued, or still buffering while it streams).
-        """
-        # Mark first, so a worker that already dequeued an item skips it
-        self._cancelled_turns.append(turn_id)
-
-        unheard_id = None
-        if self._chunk_buffer:
-            unheard_id = self._metadata_buffer.get('message_id')
-        for item in list(self.output_queue.queue):
-            if item is not None and item['metadata'].get('turn_id') == turn_id:
-                unheard_id = item['metadata'].get('message_id')
-                break
-
+        """Report an unheard item immediately, even during remote synthesis."""
         with self._speak_lock:
-            speaking = self._speaking is not None and self._speaking[0] == turn_id
-            if speaking:
-                self._report_owed = turn_id
+            items = [item for item in self._pending_speech if item.turn_id == turn_id]
+            for item in items:
+                item.cancelled.set()
+            self._pending_speech = [item for item in self._pending_speech if item.turn_id != turn_id]
 
+        result = None
+        if items:
+            first = items[0]
+            result = (EDIT_DEFERRED if first.started_at is not None
+                      else TurnEdit(first.message_id, ""))
+        elif self._chunk_buffer and self._metadata_buffer.get('turn_id') == turn_id:
+            message_id = self._metadata_buffer.get('message_id')
+            if message_id:
+                result = TurnEdit(message_id, "")
         super().on_cancel(turn_id, metadata)
-
-        if speaking:
-            return EDIT_DEFERRED
-        if unheard_id:
-            return TurnEdit(unheard_id, "")
-        return None
+        return result
 
     def _heard_prefix(self, text: str, elapsed: float) -> str:
         """

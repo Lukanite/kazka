@@ -4,10 +4,13 @@ Handles requests to various LLM providers and manages conversation context.
 """
 
 import requests
+import socket
 import json
 import uuid
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
-from typing import Dict, List, Optional, Any, Generator, TYPE_CHECKING
+from typing import Callable, Dict, List, Optional, Any, Generator, TYPE_CHECKING
 from dataclasses import dataclass, field
 from abc import ABC
 from core.config import config
@@ -15,6 +18,46 @@ from core.tool_manager import ToolManager
 
 if TYPE_CHECKING:
     from core.turn import TurnState, CancelToken
+
+
+# Transport for both providers shares the token of the current turn worker.
+_chat_cancel = ContextVar("chat_cancel", default=None)
+
+
+def _body_read_interrupter(raw, cleanup: ExitStack) -> Optional[Callable[[], None]]:
+    """
+    Build a callable that unblocks a thread reading ``raw``'s body, or None.
+
+    urllib3 2.3+ has HTTPResponse.shutdown(). Older urllib3 (1.26 on the Pi)
+    only exposes fileno(), so duplicate it while the response still owns it:
+    Stop then never acts on a descriptor that was closed and reused.
+    shutdown() acts on the socket, not the descriptor, so shutting down the
+    duplicate interrupts the original read, and closing the duplicate (via
+    ``cleanup``) leaves the connection alone.
+
+    Linux and macOS wake a blocked recv() on shutdown. Windows doesn't, so
+    there the read timeout bounds an abandoned request.
+    """
+    shutdown = getattr(raw, "shutdown", None)
+    if not callable(shutdown):
+        try:
+            # The family only labels the Python object; shutdown() is a
+            # syscall on the descriptor, so IPv6 connections work too.
+            sock = socket.fromfd(raw.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+        except (AttributeError, OSError, ValueError):
+            return None  # No live socket; the read timeout still applies
+        cleanup.callback(sock.close)
+        shutdown = lambda: sock.shutdown(socket.SHUT_RD)
+
+    def interrupt():
+        try:
+            shutdown()
+        except Exception:
+            # Already closed by the peer or reader, or (urllib3 2.x) the body
+            # was fully read and the connection released to the pool.
+            pass
+
+    return interrupt
 
 
 def new_message_id() -> str:
@@ -311,6 +354,23 @@ class LLMInterface:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    @contextmanager
+    def _chat_response(self, url, payload, headers):
+        token = _chat_cancel.get()
+        if token is not None and token.cancelled:
+            raise requests.RequestException("Turn cancelled")
+        # Ask for headers first even for a JSON response. This lets cancel
+        # interrupt a blocked body read in either protocol mode.
+        with requests.post(url, json=payload, headers=headers, stream=True,
+                           timeout=(10.0, config.network.read_timeout_seconds)) as response:
+            with ExitStack() as cleanup:
+                if token is not None:
+                    interrupt = _body_read_interrupter(response.raw, cleanup)
+                    if interrupt is not None:
+                        token.set_interrupt(interrupt)
+                        cleanup.callback(token.set_interrupt, None)
+                yield response
+
     def _make_request_to_url(self, payload: Dict[str, Any], url: str) -> requests.Response:
         """
         Make HTTP request to the LLM API using specified URL.
@@ -328,17 +388,14 @@ class LLMInterface:
         headers = self._build_headers()
 
         try:
-            response = requests.post(
-                url,
-                json=payload,
-                headers=headers,
-            )
-            # Debug: Log response status
-            print(f"   🔍 HTTP Status: {response.status_code}")
-            if response.status_code != 200:
-                print(f"   🔍 Response body: {response.text[:200]}...")
-            response.raise_for_status()
-            return response
+            with self._chat_response(url, payload, headers) as response:
+                print(f"   🔍 HTTP Status: {response.status_code}")
+                if response.status_code != 200:
+                    print(f"   🔍 Response body: {response.text[:200]}...")
+                response.raise_for_status()
+                # Cache the JSON body before closing the response.
+                _ = response.content
+                return response
         except requests.exceptions.ConnectionError:
             raise requests.RequestException("Failed to connect to LLM API")
         except requests.exceptions.HTTPError as e:
@@ -469,12 +526,7 @@ class LLMInterface:
         headers = self._build_headers()
 
         try:
-            with requests.post(
-                self.api_url,
-                json=payload,
-                headers=headers,
-                stream=True,
-            ) as response:
+            with self._chat_response(self.api_url, payload, headers) as response:
                 response.raise_for_status()
 
                 accumulated_content = ""
@@ -836,6 +888,7 @@ class ConversationManager:
         def cancelled() -> bool:
             return cancel_token is not None and cancel_token.cancelled
 
+        scope = _chat_cancel.set(cancel_token)
         message_id = None
         try:
             tools = None
@@ -919,6 +972,8 @@ class ConversationManager:
             )
             yield Complete()
             return  # Exit generator to prevent infinite retry loop
+        finally:
+            _chat_cancel.reset(scope)
 
     def _run_tools(self, turn: 'TurnState', tool_calls: List[Dict], tool_manager: ToolManager):
         """

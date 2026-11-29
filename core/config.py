@@ -142,6 +142,7 @@ class NetworkConfig:
     enable_cache_warming: bool = True  # Warm up LLM prompt cache on startup
     # Streaming settings
     enable_streaming: bool = True  # Enable streaming LLM responses for real-time console output
+    read_timeout_seconds: float = 120.0  # Maximum idle time during a chat request
     # Arbitrary params merged verbatim into the LLM request body (provider-specific passthrough)
     extra_body: dict = field(default_factory=dict)
 
@@ -502,6 +503,7 @@ class Config:
         lines.append(f'api_type = {v(n.api_type)}')
         lines.append(f'enable_cache_warming = {v(n.enable_cache_warming)}')
         lines.append(f'enable_streaming = {v(n.enable_streaming)}')
+        lines.append(f'read_timeout_seconds = {v(n.read_timeout_seconds)}')
         if n.extra_body:
             lines.append(self._dict_to_toml_section({"extra_body": n.extra_body}, "network"))
 

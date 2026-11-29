@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -311,6 +312,23 @@ class EngineTurnTestCase(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.output.cancels == [turn_id]))
         self.assertEqual(len(self.history), 2)  # History untouched
 
+    def test_reset_and_undo_stop_finished_turn_before_discard(self):
+        for action in (self.engine.reset_conversation, self.engine.undo_turn):
+            with self.subTest(action=action.__name__):
+                self.use_llm([ContentChunk("still speaking"), Complete()])
+                self.service.events.clear()
+                self.engine.process_input("talk", {'source': 'PTT'})
+                self.assertTrue(wait_until(self.turn_done))
+                turn_id = self.engine._last_turn.turn_id
+                # Keep reset local: skip memory loading and cache warmup.
+                with patch.object(self.engine, '_warmup_llm_cache'), patch.object(
+                        self.engine, '_initialize_memory'), patch.object(
+                        self.engine.memory_manager, 'get_resume_history', return_value=''):
+                    action()
+                    self.assertTrue(wait_until(lambda: self.engine._last_turn is None))
+                self.assertIn(turn_id, self.output.cancels)
+                self.assertFalse(self.history)
+
     def test_shutdown_during_blocked_turn_exits_promptly(self):
         self.use_llm([ContentChunk("..."), BLOCK, Complete()])
         self.engine.process_input("hi", {'source': 'TEXT'})
@@ -609,18 +627,177 @@ class TestTTSHeardPrefix(unittest.TestCase):
         self.assertEqual(self.heard("All. Of. It.", fraction=1.0), "All. Of. It.")
 
     def test_on_cancel_reports_queued_item_as_unheard(self):
-        self.plugin._cancelled_turns.clear()
-        self.plugin.output_queue.put({'text': "Later.", 'metadata': {'turn_id': 'T', 'message_id': 'm2'}})
-        self.plugin.tts_manager.interrupt = lambda: None
+        self.plugin.output("Later.", {'turn_id': 'T', 'message_id': 'm2'})
         result = self.plugin.on_cancel('T', {'turn_id': 'T'})
         self.assertEqual(result, TurnEdit('m2', ""))
         self.assertTrue(self.plugin.output_queue.empty())
 
-    def test_on_cancel_defers_while_speaking(self):
-        self.plugin.tts_manager.interrupt = lambda: None
-        self.plugin._speaking = ('T', 'm1')
-        self.assertIs(self.plugin.on_cancel('T', {'turn_id': 'T'}), EDIT_DEFERRED)
-        self.assertEqual(self.plugin._report_owed, 'T')
+    def test_on_cancel_defers_while_playing(self):
+        self.plugin.engine = Mock()
+        item = self.dequeue()
+        def play(text, *, cancelled, begin_playback):
+            self.assertTrue(begin_playback())
+            self.assertIs(self.plugin.on_cancel('T', {}), EDIT_DEFERRED)
+            self.assertTrue(cancelled())
+        self.plugin._speak = play
+        self.plugin._process_output(**item)
+        self.plugin.engine.report_turn_edit.assert_called_once_with('T', 'tts', TurnEdit('m1', ''))
+
+    def dequeue(self):
+        self.plugin.output("Hi.", {'turn_id': 'T', 'message_id': 'm1'})
+        return self.plugin.output_queue.get_nowait()
+
+    def test_cancel_after_dequeue_before_speak(self):
+        item = self.dequeue()
+        self.assertEqual(self.plugin.on_cancel('T', {}), TurnEdit('m1', ''))
+        self.plugin._speak = Mock()
+        self.plugin._process_output(**item)
+        self.plugin._speak.assert_not_called()
+
+    def test_cancel_before_manager_samples_generation(self):
+        from plugins.outputs.tts import TTSManager
+        manager = TTSManager.__new__(TTSManager)
+        manager._generation = 0
+        manager.remote_tts = Mock()
+        manager.local_tts = None
+        item = self.dequeue()
+        def speak(text, **playback):
+            self.assertEqual(self.plugin.on_cancel('T', {}), TurnEdit('m1', ''))
+            manager.speak(text, **playback)
+        self.plugin._speak = speak
+        self.plugin._process_output(**item)
+        manager.remote_tts.speak.assert_not_called()
+
+    def test_cancel_during_remote_synthesis_reports_zero_immediately(self):
+        from plugins.outputs.tts import OpenAICompatibleTTS
+        remote = OpenAICompatibleTTS.__new__(OpenAICompatibleTTS)
+        entered, release = threading.Event(), threading.Event()
+        def synthesize(text):
+            entered.set()
+            release.wait(5)
+            return None, 48000
+        remote.synthesize = synthesize
+        remote.play_audio_data = Mock()
+        self.plugin._speak = lambda text, cancelled, begin_playback: remote.speak(
+            text, should_stop=cancelled, begin_playback=begin_playback)
+        worker = threading.Thread(target=self.plugin._process_output, kwargs=self.dequeue())
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.plugin.on_cancel('T', {}), TurnEdit('m1', ''))
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        remote.play_audio_data.assert_not_called()
+
+
+class TestChatTimeout(unittest.TestCase):
+    def serve(self, stall):
+        """Local HTTP server: stalls after the headers, or sends a short full body."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                body = b'' if stall else b'{"ok": true}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(1 if stall else len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                release.wait(5)  # Stalling: no body bytes or EOF until the test is over.
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+
+        def stop():
+            release.set()
+            server.shutdown()
+            server.server_close()
+            server_thread.join()
+        self.addCleanup(stop)
+        return f"http://127.0.0.1:{server.server_port}/chat"
+
+    @staticmethod
+    def without_urllib3_shutdown():
+        """Make urllib3 2.3+ look like 1.26, which has fileno() but no shutdown()."""
+        from urllib3.response import HTTPResponse
+        return patch.object(HTTPResponse, 'shutdown', None)
+
+    @unittest.skipIf(sys.platform == 'win32', "Windows doesn't wake a blocked recv() on shutdown")
+    def test_cancel_releases_a_stalled_body_reader(self):
+        from contextlib import nullcontext
+        from core.anthropic_llm_interface import AnthropicLLMInterface
+        from core.llm_interface import LLMInterface
+        from core.turn import CancelToken
+
+        url = self.serve(stall=True)
+        for old_urllib3 in (False, True):
+            for provider in (LLMInterface, AnthropicLLMInterface):
+                for streaming in (True, False):
+                    with self.subTest(old_urllib3=old_urllib3, provider=provider.__name__,
+                                      streaming=streaming),                             (self.without_urllib3_shutdown() if old_urllib3 else nullcontext()):
+                        api = provider(api_url=url, system_prompt="Test")
+                        api.api_key = None
+                        manager = ConversationManager(api)
+                        turn = TurnState("turn", [], HistoryMessage(role="user", content="hi"))
+                        token = CancelToken()
+                        worker = threading.Thread(target=lambda: list(
+                            manager.run_turn(turn, streaming=streaming, cancel_token=token)))
+                        worker.start()
+                        self.assertTrue(wait_until(lambda: token._interrupt is not None))
+                        token.cancel("stop")
+                        worker.join(1)
+                        self.assertFalse(worker.is_alive())
+                        self.assertIsNone(token._interrupt)
+
+    def test_interrupt_after_body_drained_is_harmless(self):
+        # urllib3 2.3+ raises RuntimeError from shutdown() once the connection
+        # is released; the fallback's duplicate outlives urllib3's close.
+        import requests
+        from contextlib import ExitStack, nullcontext
+        from core.llm_interface import _body_read_interrupter
+
+        url = self.serve(stall=False)
+        for old_urllib3 in (False, True):
+            with self.subTest(old_urllib3=old_urllib3),                     (self.without_urllib3_shutdown() if old_urllib3 else nullcontext()),                     requests.post(url, json={}, stream=True, timeout=5) as response,                     ExitStack() as cleanup:
+                interrupt = _body_read_interrupter(response.raw, cleanup)
+                self.assertIsNotNone(interrupt)
+                self.assertEqual(response.json(), {"ok": True})
+                interrupt()  # Must not raise
+
+    def test_failing_interrupt_never_fails_a_cancel(self):
+        from core.turn import CancelToken
+
+        def broken():
+            raise RuntimeError("boom")
+
+        token = CancelToken()
+        token.set_interrupt(broken)
+        token.cancel("stop")  # Must not raise
+        self.assertTrue(token.cancelled)
+        token.set_interrupt(broken)  # Registering after cancel runs it at once; must not raise
+
+    def test_both_providers_bound_streaming_and_complete_requests(self):
+        import requests
+        from core.anthropic_llm_interface import AnthropicLLMInterface
+        from core.llm_interface import LLMInterface
+        for provider in (LLMInterface, AnthropicLLMInterface):
+            for streaming in (True, False):
+                with self.subTest(provider=provider.__name__, streaming=streaming):
+                    api = provider(system_prompt="Test")
+                    with patch('requests.post', side_effect=requests.Timeout) as post:
+                        with self.assertRaises(requests.Timeout):
+                            list(api.query("test", streaming=streaming))
+                    self.assertEqual(post.call_args.kwargs['timeout'],
+                                     (10.0, config.network.read_timeout_seconds))
 
 
 class TestCancelTriggers(unittest.TestCase):
