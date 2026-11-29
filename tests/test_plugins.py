@@ -4,14 +4,13 @@ Unit tests for plugin base classes and console output.
 
 import unittest
 import time
-import threading
-from queue import Queue
 
 import sys
 import os
 import types
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from tests.support import EngineTestCase, use_llm, wait_until
 from core.engine import AssistantEngine
 from core.plugin_base import InputPlugin, OutputPlugin, QueuedOutputPlugin
 from plugins.outputs.console import ConsoleOutputPlugin
@@ -96,19 +95,12 @@ class MockWebServer:
         self.messages.append(message)
 
 
-class TestPluginBase(unittest.TestCase):
+class TestPluginBase(EngineTestCase):
     """Test base plugin classes."""
 
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_input_plugin_initialization(self):
         """Test input plugin initializes correctly."""
@@ -131,19 +123,13 @@ class TestPluginBase(unittest.TestCase):
 
     def test_input_plugin_emit_input(self):
         """Test input plugin emits input to engine."""
-        # Start engine
-        engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        engine_thread.start()
+        use_llm(self.engine, reply="Hello back!")
+        self.start_engine(self.engine)
 
         # Create input plugin
         plugin = MockInputPlugin(self.engine)
         plugin.start()
-
-        # Track processed inputs
-        processed = []
-
-        def output_callback(text, metadata):
-            processed.append(text)
+        self.addCleanup(plugin.stop)
 
         # Register mock output to capture results
         mock_output = MockOutputPlugin(self.engine)
@@ -153,17 +139,10 @@ class TestPluginBase(unittest.TestCase):
         # Trigger input
         plugin.trigger("Hello, world!")
 
-        # Wait for LLM processing (can take several seconds depending on server load)
-        time.sleep(8.0)
-
-        # Verify output was received (LLM generates response, metadata preserved)
-        self.assertGreaterEqual(len(mock_output.outputs), 1)
+        # Verify the reply was received with metadata preserved
+        self.assertTrue(wait_until(lambda: mock_output.outputs))
+        self.assertEqual(mock_output.outputs[0]['text'], "Hello back!")
         self.assertEqual(mock_output.outputs[0]['metadata']['plugin'], 'mock_input')
-
-        # Cleanup
-        plugin.stop()
-        self.engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=2.0)
 
     def test_output_plugin_initialization(self):
         """Test output plugin initializes correctly."""
@@ -201,13 +180,6 @@ class TestQueuedOutputPlugin(unittest.TestCase):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
 
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
-
     def test_queued_plugin_initialization(self):
         """Test queued plugin initializes correctly."""
         plugin = MockQueuedOutputPlugin(self.engine, "test_queued")
@@ -239,11 +211,8 @@ class TestQueuedOutputPlugin(unittest.TestCase):
         plugin.output("Fragment 2", {})
         plugin.output("Fragment 3", {})
 
-        # Wait for processing
-        time.sleep(0.5)
-
         # Verify ordering preserved
-        self.assertEqual(len(plugin.outputs), 3)
+        self.assertTrue(wait_until(lambda: len(plugin.outputs) == 3))
         self.assertEqual(plugin.outputs[0]['text'], "Fragment 1")
         self.assertEqual(plugin.outputs[1]['text'], "Fragment 2")
         self.assertEqual(plugin.outputs[2]['text'], "Fragment 3")
@@ -259,9 +228,6 @@ class TestQueuedOutputPlugin(unittest.TestCase):
         plugin.output("Item 1", {})
         plugin.output("Item 2", {})
         plugin.output("Item 3", {})
-
-        # Give worker thread time to start processing
-        time.sleep(0.05)
 
         # Stop (should drain remaining queue)
         plugin.stop()
@@ -282,11 +248,8 @@ class TestQueuedOutputPlugin(unittest.TestCase):
         queue_size = plugin.get_queue_size()
         self.assertGreaterEqual(queue_size, 0)
 
-        # Wait for processing
-        time.sleep(0.5)
-
-        # Queue should be empty
-        self.assertEqual(plugin.get_queue_size(), 0)
+        # Queue should empty as the worker processes it
+        self.assertTrue(wait_until(lambda: plugin.get_queue_size() == 0))
 
         plugin.stop()
 
@@ -297,13 +260,6 @@ class TestConsoleOutputPlugin(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_console_plugin_initialization(self):
         """Test console plugin initializes correctly."""
@@ -331,11 +287,8 @@ class TestConsoleOutputPlugin(unittest.TestCase):
         # Queue output
         plugin.output("Test output", {'source': 'VAD', 'plugin': 'voice'})
 
-        # Wait for processing
-        time.sleep(0.2)
-
         # Verify queue drained
-        self.assertEqual(plugin.get_queue_size(), 0)
+        self.assertTrue(wait_until(lambda: plugin.get_queue_size() == 0))
 
         plugin.stop()
 

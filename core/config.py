@@ -718,5 +718,6 @@ class Config:
         print("=" * 50)
 
 
-# Global configuration instance
-config = Config()
+# Global configuration instance. KAZKA_CONFIG picks a different settings file,
+# e.g. the test suite's tests/test_settings.toml.
+config = Config(os.environ.get("KAZKA_CONFIG", "assistant_settings.toml"))

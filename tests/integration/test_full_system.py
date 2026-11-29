@@ -8,21 +8,22 @@ These tests verify end-to-end functionality of the complete system:
 - Queue handling under load
 - Graceful shutdown
 
-Note: These tests use real LLM integration, so they require
-the LLM server to be running and may be slow.
+The LLM is a scripted fake, so these run without a server and finish in
+seconds. For a check against a real LLM server, see test_live_llm.py.
 """
 
 import unittest
 import time
 import threading
-from unittest.mock import Mock, patch
 
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
+from tests.support import BLOCK, EngineTestCase, settle, stop_engine, use_llm, wait_until
 from core.engine import AssistantEngine
-from core.plugin_base import InputPlugin, QueuedOutputPlugin
+from core.llm_interface import Complete, ContentChunk
+from core.plugin_base import QueuedOutputPlugin
 from plugins.inputs.text.text_plugin import TextInputPlugin
 from plugins.outputs.console import ConsoleOutputPlugin
 
@@ -43,7 +44,7 @@ class CollectorOutputPlugin(QueuedOutputPlugin):
             self.collected.append({
                 'text': text,
                 'metadata': metadata.copy(),
-                'timestamp': time.time()
+                'timestamp': time.monotonic()
             })
 
     def should_handle(self, metadata):
@@ -53,6 +54,9 @@ class CollectorOutputPlugin(QueuedOutputPlugin):
         with self._lock:
             return list(self.collected)
 
+    def texts(self):
+        return [item['text'] for item in self.get_collected()]
+
     def clear(self):
         with self._lock:
             self.collected.clear()
@@ -61,12 +65,13 @@ class CollectorOutputPlugin(QueuedOutputPlugin):
         pass
 
 
-class TestFullSystemFlow(unittest.TestCase):
+class TestFullSystemFlow(EngineTestCase):
     """Test complete system with all components."""
 
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
+        self.llm = use_llm(self.engine, reply="Hello!")
 
         # Create plugins
         self.text_input = TextInputPlugin(self.engine)
@@ -79,57 +84,32 @@ class TestFullSystemFlow(unittest.TestCase):
         self.engine.register_output("console", self.console)
 
         # Start engine and plugins
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
-
-        self.text_input.start()
-        self.collector.start()
-        self.console.start()
-        time.sleep(0.1)
-
-    def tearDown(self):
-        """Clean up after tests."""
-        self.text_input.stop()
-        self.collector.stop()
-        self.console.stop()
-
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=5.0)
+        self.start_engine(self.engine)
+        for plugin in (self.text_input, self.collector, self.console):
+            plugin.start()
+            self.addCleanup(plugin.stop)
 
     def test_text_input_to_llm_response(self):
         """Test text input flows through to LLM and produces output."""
-        # Submit text input
         self.text_input.submit("Say hello in one word")
 
-        # Wait for LLM processing
-        time.sleep(10.0)
-
-        # Verify output was collected
-        collected = self.collector.get_collected()
-        self.assertGreaterEqual(len(collected), 1)
+        self.assertTrue(wait_until(lambda: self.collector.get_collected()))
 
         # Verify metadata preserved
+        collected = self.collector.get_collected()
+        self.assertEqual(collected[0]['text'], "Hello!")
         self.assertEqual(collected[0]['metadata']['source'], 'TEXT')
         self.assertEqual(collected[0]['metadata']['plugin'], 'text')
 
     def test_multiple_sequential_inputs(self):
         """Test multiple inputs are processed in order."""
-        # Submit first input
+        self.llm.steps = [[ContentChunk("One."), Complete()], [ContentChunk("Two."), Complete()]]
+
         self.text_input.submit("Say one")
-        time.sleep(10.0)
+        self.assertTrue(wait_until(lambda: self.collector.texts() == ["One."]))
 
-        first_count = len(self.collector.get_collected())
-        self.assertGreaterEqual(first_count, 1)
-
-        # Submit second input
         self.text_input.submit("Say two")
-        time.sleep(10.0)
-
-        # Verify we got more outputs
-        collected = self.collector.get_collected()
-        self.assertGreater(len(collected), first_count)
+        self.assertTrue(wait_until(lambda: self.collector.texts() == ["One.", "Two."]))
 
     def test_endpoint_communication(self):
         """Test plugins can communicate via endpoints."""
@@ -141,7 +121,6 @@ class TestFullSystemFlow(unittest.TestCase):
             return {'status': 'received'}
 
         self.engine.register_endpoint("test", "message", test_handler)
-        time.sleep(0.1)
 
         # Send message via endpoint
         result = self.engine.endpoint_call("test", "message", {'content': 'hello'})
@@ -153,52 +132,33 @@ class TestFullSystemFlow(unittest.TestCase):
 
     def test_broadcast_reaches_all_outputs(self):
         """Test that output broadcasts reach all registered outputs."""
-        # Submit input
         self.text_input.submit("Say test")
 
-        # Wait for LLM
-        time.sleep(10.0)
-
         # Collector should have received output
-        collected = self.collector.get_collected()
-        self.assertGreaterEqual(len(collected), 1)
+        self.assertTrue(wait_until(lambda: self.collector.texts() == ["Hello!"]))
 
     def test_graceful_shutdown_with_pending_input(self):
         """Test graceful shutdown while input is processing."""
-        # Submit input
+        self.llm.steps = [[ContentChunk("Once upon a time"), BLOCK, Complete()]]
         self.text_input.submit("Tell me a short story")
 
-        # Start shutdown before LLM completes
-        time.sleep(1.0)
-
-        # Shutdown should not hang
+        # Shut down while the LLM is still mid-reply
+        self.assertTrue(wait_until(lambda: self.llm.calls == 1))
         self.text_input.stop()
         self.collector.stop()
         self.console.stop()
         self.engine.shutdown(save_memories=False)
 
-        # Wait for shutdown with timeout (may take longer if LLM is mid-response)
-        self.engine_thread.join(timeout=15.0)
-        self.assertFalse(self.engine_thread.is_alive())
+        self.engine.engine_thread.join(timeout=10.0)
+        self.assertFalse(self.engine.engine_thread.is_alive())
 
 
-class TestVoicePluginEndpointIntegration(unittest.TestCase):
+class TestVoicePluginEndpointIntegration(EngineTestCase):
     """Test voice plugin endpoint integration without real audio."""
 
     def setUp(self):
         """Set up test fixtures."""
-        self.engine = AssistantEngine()
-
-        # Start engine
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=5.0)
+        self.engine = self.start_engine()
 
     def test_wake_requested_endpoint_exists(self):
         """Test that voice plugin endpoints can be registered."""
@@ -209,11 +169,10 @@ class TestVoicePluginEndpointIntegration(unittest.TestCase):
             wake_triggered.append(data)
 
         self.engine.register_endpoint("voice", "wake_requested", on_wake)
-        time.sleep(0.1)
 
         # Send wake request (simulating button press)
         self.engine.endpoint_send("voice", "wake_requested", {'source': 'test'})
-        time.sleep(0.2)
+        settle(self.engine)
 
         # Verify handler was called
         self.assertEqual(len(wake_triggered), 1)
@@ -227,24 +186,24 @@ class TestVoicePluginEndpointIntegration(unittest.TestCase):
             state_changes.append(data.get('state'))
 
         self.engine.register_endpoint("led", "set_state", on_set_state)
-        time.sleep(0.1)
 
         # Simulate voice plugin sending state changes
         states = ["LISTENING", "PROCESSING_VAD", "WAITING"]
         for state in states:
             self.engine.endpoint_send("led", "set_state", {'state': state})
-            time.sleep(0.1)
+        settle(self.engine)
 
-        # Verify all states received
+        # Verify all states received, in order
         self.assertEqual(state_changes, states)
 
 
-class TestQueueHandling(unittest.TestCase):
+class TestQueueHandling(EngineTestCase):
     """Test queue handling under various conditions."""
 
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
+        self.llm = use_llm(self.engine)
 
         self.text_input = TextInputPlugin(self.engine)
         self.collector = CollectorOutputPlugin(self.engine)
@@ -252,60 +211,57 @@ class TestQueueHandling(unittest.TestCase):
         self.engine.register_input("text", self.text_input)
         self.engine.register_output("collector", self.collector)
 
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
-
-        self.text_input.start()
-        self.collector.start()
-        time.sleep(0.1)
-
-    def tearDown(self):
-        """Clean up after tests."""
-        self.text_input.stop()
-        self.collector.stop()
-
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=5.0)
+        self.start_engine(self.engine)
+        for plugin in (self.text_input, self.collector):
+            plugin.start()
+            self.addCleanup(plugin.stop)
 
     def test_rapid_inputs_queued(self):
-        """Test rapid inputs are queued and processed."""
+        """Test rapid inputs are queued and processed in order."""
+        self.llm.steps = [[ContentChunk(f"Reply {i}."), Complete()] for i in range(3)]
+
         # Submit multiple inputs rapidly
         for i in range(3):
             self.text_input.submit(f"Say {i}")
 
-        # Wait for all to process
-        time.sleep(25.0)
-
-        # All inputs should have generated outputs
-        collected = self.collector.get_collected()
-        self.assertGreaterEqual(len(collected), 3)
+        # All inputs should have generated outputs, in order
+        self.assertTrue(wait_until(lambda: len(self.collector.get_collected()) >= 3))
+        self.assertEqual(self.collector.texts(), ["Reply 0.", "Reply 1.", "Reply 2."])
 
     def test_output_ordering_preserved(self):
-        """Test that output ordering is preserved for single input."""
-        # Submit input that might generate multiple fragments
+        """Test that output ordering is preserved for a reply in several fragments."""
+        self.llm.steps = [[ContentChunk("One. ", is_final=True), ContentChunk("Two. ", is_final=True),
+                           ContentChunk("Three."), Complete()]]
+
         self.text_input.submit("Count from 1 to 3")
 
-        # Wait for processing
-        time.sleep(10.0)
-
-        # Outputs should have timestamps in order
+        self.assertTrue(wait_until(lambda: "".join(self.collector.texts()) == "One. Two. Three."),
+                        f"got {self.collector.texts()}")
         collected = self.collector.get_collected()
-        if len(collected) > 1:
-            for i in range(1, len(collected)):
-                self.assertGreaterEqual(
-                    collected[i]['timestamp'],
-                    collected[i-1]['timestamp']
-                )
+        timestamps = [item['timestamp'] for item in collected]
+        self.assertEqual(timestamps, sorted(timestamps))
 
 
 class TestPluginLifecycle(unittest.TestCase):
     """Test plugin lifecycle management."""
 
+    def run_engine(self, engine):
+        thread = threading.Thread(target=engine.run, daemon=True, name="TestEngine")
+        engine.engine_thread = thread
+        self.addCleanup(stop_engine, engine, thread)
+        thread.start()
+        self.assertTrue(wait_until(lambda: engine.running))
+
     def test_plugins_start_before_engine(self):
-        """Test plugins can be started before engine thread."""
+        """
+        Test an output plugin can be started before the engine thread.
+
+        Input plugins that register endpoints can't: register_endpoint()
+        blocks until the engine handles it (up to 5s), which is why
+        engine.startup() starts the engine thread first.
+        """
         engine = AssistantEngine()
+        use_llm(engine, reply="Hello!")
 
         # Register plugins first
         text_input = TextInputPlugin(engine)
@@ -314,28 +270,18 @@ class TestPluginLifecycle(unittest.TestCase):
         engine.register_input("text", text_input)
         engine.register_output("collector", collector)
 
-        # Start plugins
-        text_input.start()
+        # Start the collector, then the engine, then the text input
         collector.start()
-
-        # Then start engine
-        engine_thread = threading.Thread(target=engine.run, daemon=False)
-        engine_thread.start()
-        time.sleep(0.2)
+        self.addCleanup(collector.stop)
+        self.run_engine(engine)
+        text_input.start()
+        self.addCleanup(text_input.stop)
 
         # Submit input
         text_input.submit("Hello")
-        time.sleep(10.0)
 
         # Should work
-        collected = collector.get_collected()
-        self.assertGreaterEqual(len(collected), 1)
-
-        # Cleanup
-        text_input.stop()
-        collector.stop()
-        engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=5.0)
+        self.assertTrue(wait_until(lambda: collector.texts() == ["Hello!"]))
 
     def test_plugins_can_stop_independently(self):
         """Test plugins can be stopped while engine runs."""
@@ -347,23 +293,18 @@ class TestPluginLifecycle(unittest.TestCase):
         engine.register_input("text", text_input)
         engine.register_output("collector", collector)
 
-        engine_thread = threading.Thread(target=engine.run, daemon=False)
-        engine_thread.start()
-        time.sleep(0.1)
+        self.run_engine(engine)
 
         text_input.start()
+        self.addCleanup(text_input.stop)
         collector.start()
 
         # Stop collector while engine runs
         collector.stop()
+        settle(engine)
 
         # Engine should still be running
         self.assertTrue(engine.running)
-
-        # Cleanup
-        text_input.stop()
-        engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=5.0)
 
 
 if __name__ == '__main__':

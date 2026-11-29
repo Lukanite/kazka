@@ -3,14 +3,13 @@ Unit tests for the core engine and request system.
 """
 
 import unittest
-import time
-import threading
 from queue import Queue
 
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from tests.support import EngineTestCase, wait_until
 from core.engine import AssistantEngine
 from core.requests import (
     ProcessInputRequest,
@@ -54,20 +53,13 @@ class TestEngineRequests(unittest.TestCase):
         self.assertTrue(req.is_sync())
 
 
-class TestEngine(unittest.TestCase):
+class TestEngine(EngineTestCase):
     """Test engine core functionality."""
 
     def setUp(self):
         """Set up test fixtures."""
         # Use default config (None triggers global config)
         self.engine = AssistantEngine()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_engine_initialization(self):
         """Test engine initializes correctly."""
@@ -78,12 +70,9 @@ class TestEngine(unittest.TestCase):
 
     def test_engine_starts_and_stops(self):
         """Test engine thread starts and stops cleanly."""
-        # Start engine thread
-        engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        engine_thread.start()
-
-        # Wait for startup
-        time.sleep(0.1)
+        # Start engine thread (returns once it is running)
+        self.start_engine(self.engine)
+        engine_thread = self.engine.engine_thread
         self.assertTrue(self.engine.running)
 
         # Request shutdown
@@ -97,8 +86,7 @@ class TestEngine(unittest.TestCase):
     def test_endpoint_registration(self):
         """Test endpoint registration."""
         # Start engine
-        engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        engine_thread.start()
+        self.start_engine(self.engine)
 
         # Register endpoint
         callback_called = False
@@ -118,15 +106,10 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(result, "success")
         self.assertTrue(callback_called)
 
-        # Cleanup
-        self.engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=2.0)
-
     def test_endpoint_send_async(self):
         """Test asynchronous endpoint messaging."""
         # Start engine
-        engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        engine_thread.start()
+        self.start_engine(self.engine)
 
         # Register endpoint
         received_data = []
@@ -139,36 +122,24 @@ class TestEngine(unittest.TestCase):
         # Send message (async)
         self.engine.endpoint_send("test", "endpoint", {'value': 42})
 
-        # Wait for processing
-        time.sleep(0.2)
-
         # Verify callback was called
+        self.assertTrue(wait_until(lambda: received_data))
         self.assertEqual(len(received_data), 1)
         self.assertEqual(received_data[0]['value'], 42)
-
-        # Cleanup
-        self.engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=2.0)
 
     def test_nonexistent_endpoint(self):
         """Test calling nonexistent endpoint returns None."""
         # Start engine
-        engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        engine_thread.start()
+        self.start_engine(self.engine)
 
         # Call nonexistent endpoint
         result = self.engine.endpoint_call("nonexistent", "endpoint", {}, timeout=1.0)
         self.assertIsNone(result)
 
-        # Cleanup
-        self.engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=2.0)
-
     def test_request_queue_processing(self):
         """Test engine processes requests from queue."""
         # Start engine
-        engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        engine_thread.start()
+        self.start_engine(self.engine)
 
         # Submit multiple requests
         processed = []
@@ -191,15 +162,9 @@ class TestEngine(unittest.TestCase):
         self.engine.endpoint_send("test", "ep2", {})
         self.engine.endpoint_send("test", "ep3", {})
 
-        # Wait for processing
-        time.sleep(0.3)
-
         # Verify all processed in order
+        self.assertTrue(wait_until(lambda: len(processed) == 3))
         self.assertEqual(processed, [1, 2, 3])
-
-        # Cleanup
-        self.engine.shutdown(save_memories=False)
-        engine_thread.join(timeout=2.0)
 
 
 if __name__ == '__main__':

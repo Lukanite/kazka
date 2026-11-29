@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from tests.support import BLOCK, FakeLLM, settle, wait_until
 from core.config import config
 from core.engine import AssistantEngine
 from core.llm_interface import (
@@ -28,40 +29,6 @@ from core.turn import (
 )
 from core.llm_interface import ConversationManager, INTERRUPTED_MARKER
 import core.engine as engine_module
-
-BLOCK = object()
-
-
-def wait_until(predicate, timeout=3.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.01)
-    return predicate()
-
-
-class FakeLLM:
-    """Replays one script step per query() call."""
-
-    def __init__(self, steps):
-        self.steps = list(steps)
-        self.calls = 0
-        self.release = threading.Event()
-        self.closed = threading.Event()
-        self.system_prompt = ""
-
-    def query(self, user_message=None, conversation_history=None, tools=None, streaming=False):
-        self.calls += 1
-        step = self.steps.pop(0) if self.steps else [Complete()]
-        try:
-            for item in step:
-                if item is BLOCK:
-                    self.release.wait(timeout=10)
-                    continue
-                yield item
-        finally:
-            self.closed.set()
 
 
 class FakeToolManager:
@@ -242,7 +209,7 @@ class EngineTurnTestCase(unittest.TestCase):
         chunks_before = list(self.output.chunks)
         llm.release.set()
         self.assertTrue(llm.closed.wait(timeout=3))
-        time.sleep(0.1)
+        settle(self.engine)
         self.assertEqual(self.output.chunks, chunks_before)
         self.assertEqual(len(self.history), 2)
 
@@ -259,7 +226,7 @@ class EngineTurnTestCase(unittest.TestCase):
         self.assertTrue(tools.started.wait(timeout=3))
 
         self.engine.cancel_turn("test")
-        time.sleep(0.2)
+        settle(self.engine)
         self.assertIsNotNone(self.engine._turn, "turn must wait for the running tool")
         self.assertEqual(len(self.output.cancels), 1)
 
@@ -280,7 +247,7 @@ class EngineTurnTestCase(unittest.TestCase):
         self.engine.process_input("one", {'source': 'TEXT'})
         self.assertTrue(wait_until(lambda: self.engine._turn is not None))
         self.engine.process_input("two", {'source': 'TEXT'})
-        time.sleep(0.2)
+        settle(self.engine)
         self.assertEqual(llm.calls, 1, "second input must wait for the first turn")
 
         llm.release.set()
@@ -380,6 +347,7 @@ class TestQueuedOutputCancel(unittest.TestCase):
     def test_cancel_drops_queued_items_for_that_turn_only(self):
         processed = []
         gate = threading.Event()
+        busy = threading.Event()
 
         class SlowOutput(QueuedOutputPlugin):
             interrupted = 0
@@ -388,6 +356,7 @@ class TestQueuedOutputCancel(unittest.TestCase):
                 pass
 
             def _process_output(self, text, metadata):
+                busy.set()
                 gate.wait(timeout=5)
                 processed.append(text)
 
@@ -398,7 +367,7 @@ class TestQueuedOutputCancel(unittest.TestCase):
         plugin.start()
         try:
             plugin.output("busy", {'turn_id': 'a'})
-            time.sleep(0.1)  # Worker is now blocked on "busy"
+            self.assertTrue(busy.wait(timeout=5))  # Worker is now blocked on "busy"
             plugin.output("a2", {'turn_id': 'a'})
             plugin.output("b1", {'turn_id': 'b'})
             plugin.output("a3", {'turn_id': 'a'})
@@ -434,7 +403,7 @@ class EngineEditTests(EngineTurnTestCase):
         self.assertTrue(wait_until(lambda: self.output.cancels))
 
         self.engine.process_input("wait", {'source': 'TEXT'})
-        time.sleep(0.2)
+        settle(self.engine)
         self.assertEqual(llm.calls, 1, "next input waits for the edit report")
 
         self.engine.report_turn_edit(self.output.cancels[0], "recorder", TurnEdit(reply_id, "Sure. "))

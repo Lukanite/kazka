@@ -1,0 +1,45 @@
+# Settings for the test suite. tests/__init__.py loads this file instead of
+# assistant_settings.toml, so tests behave the same on every machine.
+#
+# Nothing here should reach the network or hardware: the LLM URL points at a
+# closed local port (tests use a scripted fake LLM instead), and local TTS,
+# remote TTS and remote speech recognition are off. Memory, log and search
+# index paths are replaced with a temporary directory at import time.
+
+[assistant]
+name = "Kazka"
+system_prompt_file = "prompts/system_prompt.txt"
+character_prompt_file = "prompts/character_prompt.txt"
+enable_thinking_mode = false
+
+[network]
+api_url = "http://127.0.0.1:9/v1/chat/completions"
+model = "test-model"
+api_key = ""
+api_type = "openai"
+enable_streaming = true
+enable_cache_warming = false
+read_timeout_seconds = 5.0
+
+[tts]
+enabled = false
+
+[remote_tts]
+use_remote_tts = false
+
+[speech_recognition]
+use_remote_api = false
+
+[memory]
+prompts_dir = "prompts"
+resume_history_count = 3
+
+[sleep]
+enabled = false
+
+[tools]
+enable_tools = true
+disabled_tools = []
+
+[conversation_search]
+enabled = false

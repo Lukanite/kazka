@@ -526,7 +526,21 @@ python -m unittest tests.integration.test_full_system
 
 # Verbose output
 python -m unittest discover tests -v
+
+# Also run the live smoke test against the LLM in your assistant_settings.toml
+KAZKA_LIVE_TESTS=1 python -m unittest tests.integration.test_live_llm
 ```
+
+The suite needs no LLM server, microphone or speakers, and gives the same results on every machine:
+
+- **Fixed settings.** Tests load [tests/test_settings.toml](tests/test_settings.toml) instead of your `assistant_settings.toml`, and ignore Kazka's environment-variable overrides. Your memory file and logs are never touched: tests use a temporary directory.
+- **Scripted LLM.** Tests that need replies use `FakeLLM` from [tests/support.py](tests/support.py), so they don't depend on server speed. Only the opt-in live test talks to a real LLM.
+- **No fixed sleeps.** Use `wait_until(condition)` to wait for something to happen, and `settle(engine)` before asserting that something *didn't* happen (it waits until the engine has handled everything queued so far).
+- **Engines always stop.** Subclass `EngineTestCase` and call `self.start_engine()`, which shuts the engine down after the test even if `setUp` fails.
+
+New test modules must import `tests.support` before anything from `core/`; the tests package raises an error if they don't.
+
+To run Kazka itself with a different settings file, set `KAZKA_CONFIG` to its path.
 
 ## Hardware Requirements
 

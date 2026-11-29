@@ -1,24 +1,25 @@
 """
 Integration test: Simple input → engine → output flow.
 
-Tests the full pipeline without LLM:
+Tests the full pipeline with a scripted fake LLM:
 1. Input plugin emits text
 2. Engine processes and broadcasts to outputs
 3. Output plugin receives and handles
 
-This validates the core architecture works end-to-end.
+This validates the core architecture works end-to-end. For a check against
+a real LLM server, see test_live_llm.py.
 """
 
 import unittest
-import time
 import threading
-from queue import Queue
 
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
+from tests.support import BLOCK, EngineTestCase, use_llm, wait_until
 from core.engine import AssistantEngine
+from core.llm_interface import Complete, ContentChunk
 from core.plugin_base import InputPlugin, QueuedOutputPlugin
 
 
@@ -85,18 +86,22 @@ class TestOutputPlugin(QueuedOutputPlugin):
         with self.received_lock:
             return list(self.received)
 
+    def texts(self):
+        return [item['text'] for item in self.get_received()]
+
     def clear(self):
         """Clear received outputs."""
         with self.received_lock:
             self.received.clear()
 
 
-class TestSimpleFlow(unittest.TestCase):
+class TestSimpleFlow(EngineTestCase):
     """Test the complete input → engine → output flow."""
 
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
+        self.llm = use_llm(self.engine, reply="Hi there.")
 
         # Create plugins
         self.text_input = TextInputPlugin(self.engine)
@@ -106,110 +111,74 @@ class TestSimpleFlow(unittest.TestCase):
         self.engine.register_input("text", self.text_input)
         self.engine.register_output("test", self.test_output)
 
-        # Start engine in background thread
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-
-        # Start plugins (after engine is running)
+        # Start engine in background thread, then plugins
+        self.start_engine(self.engine)
         self.text_input.start()
         self.test_output.start()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        # Stop plugins
-        self.text_input.stop()
-        self.test_output.stop()
-
-        # Stop engine
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
+        self.addCleanup(self.test_output.stop)
 
     def test_input_reaches_output(self):
         """Test that input flows through engine to output."""
-        # Submit input
         self.text_input.submit("Say hi")
 
-        # Wait for LLM processing
-        time.sleep(5.0)
+        self.assertTrue(wait_until(lambda: self.test_output.get_received()))
 
-        # Verify output received from LLM
         received = self.test_output.get_received()
-        self.assertGreaterEqual(len(received), 1)
-        # LLM should respond with something
-        self.assertIsInstance(received[0]['text'], str)
-        self.assertGreater(len(received[0]['text']), 0)
+        self.assertEqual(received[0]['text'], "Hi there.")
         # Metadata should be preserved
         self.assertEqual(received[0]['metadata']['source'], 'TEXT')
         self.assertEqual(received[0]['metadata']['plugin'], 'text')
 
     def test_multiple_inputs_sequential(self):
         """Test multiple inputs are processed sequentially."""
-        # Submit first input and wait for response
+        self.llm.steps = [[ContentChunk("One."), Complete()], [ContentChunk("Two."), Complete()]]
+
         self.text_input.submit("Say one")
-        time.sleep(5.0)
+        self.assertTrue(wait_until(lambda: self.test_output.texts() == ["One."]))
 
-        first_count = len(self.test_output.get_received())
-        self.assertGreaterEqual(first_count, 1)
-
-        # Submit second input
         self.text_input.submit("Say two")
-        time.sleep(5.0)
-
-        # Verify we got more outputs
-        received = self.test_output.get_received()
-        self.assertGreater(len(received), first_count)
+        self.assertTrue(wait_until(lambda: self.test_output.texts() == ["One.", "Two."]))
 
     def test_endpoint_message_input(self):
         """Test input via endpoint messaging."""
-        # Send input via endpoint
         self.engine.endpoint_send("text", "submit", {'text': "Say hello"})
 
-        # Wait for LLM processing (can take several seconds depending on server load)
-        time.sleep(8.0)
-
-        # Verify output received
-        received = self.test_output.get_received()
-        self.assertGreaterEqual(len(received), 1)
-        self.assertIsInstance(received[0]['text'], str)
+        self.assertTrue(wait_until(lambda: self.test_output.texts() == ["Hi there."]))
 
     def test_endpoint_call_returns_response(self):
         """Test synchronous endpoint call returns response."""
-        # Call endpoint synchronously
         response = self.engine.endpoint_call("text", "submit", {'text': "Say test"})
 
         # Verify response from endpoint
         self.assertEqual(response['status'], 'submitted')
 
-        # Wait for LLM and verify output (may take longer on slower systems)
-        time.sleep(10.0)
-        received = self.test_output.get_received()
-        self.assertGreaterEqual(len(received), 1)
+        # And the input still produces a reply
+        self.assertTrue(wait_until(lambda: self.test_output.texts() == ["Hi there."]))
 
     def test_clean_shutdown(self):
-        """Test clean shutdown completes without hanging."""
-        # Submit an input
+        """Test clean shutdown completes without hanging while a reply is in flight."""
+        self.llm.steps = [[ContentChunk("Bye"), BLOCK, Complete()]]
         self.text_input.submit("Say bye")
-
-        # Give it a moment to start processing
-        time.sleep(0.5)
+        self.assertTrue(wait_until(lambda: self.llm.calls == 1))
 
         # Shutdown should complete cleanly
         self.text_input.stop()
         self.test_output.stop()
         self.engine.shutdown(save_memories=False)
-        self.engine_thread.join(timeout=10.0)
+        self.engine.engine_thread.join(timeout=10.0)
 
         # Verify engine stopped
+        self.assertFalse(self.engine.engine_thread.is_alive())
         self.assertFalse(self.engine.running)
 
 
-class TestMultipleOutputPlugins(unittest.TestCase):
+class TestMultipleOutputPlugins(EngineTestCase):
     """Test broadcasting to multiple output plugins."""
 
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
+        use_llm(self.engine, reply="Hello to you both.")
 
         # Create input
         self.text_input = TextInputPlugin(self.engine)
@@ -224,41 +193,22 @@ class TestMultipleOutputPlugins(unittest.TestCase):
         self.engine.register_output("output1", self.output1)
         self.engine.register_output("output2", self.output2)
 
-        # Start engine
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-
-        # Start plugins
+        # Start engine, then plugins
+        self.start_engine(self.engine)
         self.text_input.start()
-        self.output1.start()
-        self.output2.start()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        self.text_input.stop()
-        self.output1.stop()
-        self.output2.stop()
-
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
+        for output in (self.output1, self.output2):
+            output.start()
+            self.addCleanup(output.stop)
 
     def test_broadcast_reaches_all_outputs(self):
         """Test input broadcasts to all registered outputs."""
-        # Submit input
         self.text_input.submit("Say hello")
 
-        # Wait for LLM processing
-        time.sleep(5.0)
+        self.assertTrue(wait_until(lambda: self.output1.texts() and self.output2.texts()))
 
-        # Verify both outputs received the same content
-        received1 = self.output1.get_received()
-        received2 = self.output2.get_received()
-
-        self.assertGreaterEqual(len(received1), 1)
-        self.assertGreaterEqual(len(received2), 1)
         # Both outputs should receive identical responses
-        self.assertEqual(received1[0]['text'], received2[0]['text'])
+        self.assertEqual(self.output1.texts(), ["Hello to you both."])
+        self.assertEqual(self.output2.texts(), ["Hello to you both."])
 
 
 if __name__ == '__main__':
