@@ -729,7 +729,8 @@ class TestChatTimeout(unittest.TestCase):
     def without_urllib3_shutdown():
         """Make urllib3 2.3+ look like 1.26, which has fileno() but no shutdown()."""
         from urllib3.response import HTTPResponse
-        return patch.object(HTTPResponse, 'shutdown', None)
+        # create=True: urllib3 before 2.3 has no shutdown() to patch out
+        return patch.object(HTTPResponse, 'shutdown', None, create=True)
 
     @unittest.skipIf(sys.platform == 'win32', "Windows doesn't wake a blocked recv() on shutdown")
     def test_cancel_releases_a_stalled_body_reader(self):
