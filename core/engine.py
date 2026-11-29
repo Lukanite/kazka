@@ -885,7 +885,7 @@ class AssistantEngine:
 
                 # Form memories
                 try:
-                    self.memory_manager.process_and_save(history)
+                    self.memory_manager.process_and_save(history, log_path=log_path)
                     print(f"✅ Memories saved. {config.assistant.name} will remember you next time!")
                 except Exception as e:
                     print(f"❌ Error saving memories: {e}")
@@ -926,7 +926,7 @@ class AssistantEngine:
                 log_path = self.memory_manager.save_conversation_log(history)
                 if log_path:
                     self._notify_service_plugins("on_conversation_log_saved", log_path)
-                self.memory_manager.process_and_save(history)
+                self.memory_manager.process_and_save(history, log_path=log_path)
 
             # 2. Clear history, rebuild prompt from the now-updated memory bank.
             self._rebuild_fresh_context()
