@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+import tests.support  # noqa: F401  (isolates settings before core is imported)
 from core.config import config
 from core.llm_interface import HistoryMessage
 import core.memory_manager as memory_module

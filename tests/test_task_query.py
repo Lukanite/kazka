@@ -16,6 +16,7 @@ import requests
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+import tests.support  # noqa: F401  (isolates settings before core is imported)
 from core.config import Config, config
 from core.llm_interface import LLMInterface, ContentChunk, ThinkingChunk, Complete
 from core.anthropic_llm_interface import AnthropicLLMInterface
