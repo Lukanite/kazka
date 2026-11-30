@@ -6,15 +6,33 @@ the plugin's endpoint and programmatic input methods.
 """
 
 import unittest
-import time
 import threading
 
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from tests.support import EngineTestCase, use_llm, wait_until
 from core.engine import AssistantEngine
+from core.plugin_base import OutputPlugin
 from plugins.inputs.text.text_plugin import TextInputPlugin
+
+
+class RecordingOutput(OutputPlugin):
+    """Collects the replies the engine broadcasts."""
+
+    def __init__(self, engine):
+        super().__init__(engine, "recorder")
+        self.outputs = []
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def output(self, text, metadata):
+        self.outputs.append((text, dict(metadata)))
 
 
 class TestTextPluginBasic(unittest.TestCase):
@@ -23,13 +41,6 @@ class TestTextPluginBasic(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_text_plugin_initialization(self):
         """Test text plugin initializes correctly."""
@@ -54,60 +65,50 @@ class TestTextPluginBasic(unittest.TestCase):
         self.assertEqual(plugin.text_key, 'i')
 
 
-class TestTextPluginSubmit(unittest.TestCase):
+class TestTextPluginSubmit(EngineTestCase):
     """Test text plugin submit functionality."""
 
     def setUp(self):
         """Set up test fixtures with running engine."""
         self.engine = AssistantEngine()
-
-        # Track inputs received by engine
-        self.received_inputs = []
-
-        # Start engine
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
+        self.llm = use_llm(self.engine, reply="Got it.")
+        self.output = RecordingOutput(self.engine)
+        self.engine.register_output("recorder", self.output)
+        self.start_engine(self.engine)
 
         # Create and start text plugin
         self.text_plugin = TextInputPlugin(self.engine)
         self.text_plugin.start()
-        time.sleep(0.1)
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.text_plugin.running:
-            self.text_plugin.stop()
-
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
+        self.addCleanup(self.text_plugin.stop)
 
     def test_submit_sends_to_engine(self):
         """Test submit() sends input to engine."""
-        # Note: This will trigger LLM query, but we just verify the mechanism works
         self.text_plugin.submit("Hello test")
 
-        # Wait for processing
-        time.sleep(0.2)
-
-        # Plugin should have emitted input (engine will process it)
-        # We can't easily verify without mocking, but no exception means success
+        self.assertTrue(wait_until(lambda: self.output.outputs))
+        text, metadata = self.output.outputs[0]
+        self.assertEqual(text, "Got it.")
+        self.assertEqual(metadata['source'], 'TEXT')
 
     def test_submit_empty_string_ignored(self):
         """Test that empty strings are ignored."""
         self.text_plugin.submit("")
         self.text_plugin.submit("   ")
 
-        # No exception should occur
+        # Inputs are handled in order, so once a real one has been answered
+        # the empty ones would have been too
+        self.text_plugin.submit("Real input")
+        self.assertTrue(wait_until(lambda: self.output.outputs))
+        self.assertEqual(self.llm.calls, 1)
 
     def test_endpoint_submit(self):
         """Test programmatic submit via endpoint."""
         # Call endpoint
         response = self.engine.endpoint_call("text", "submit", {'text': 'Test via endpoint'})
 
-        # Verify response
+        # Verify response, and that the text reached the LLM
         self.assertEqual(response['status'], 'submitted')
+        self.assertTrue(wait_until(lambda: self.output.outputs))
 
 
 class TestTextPluginShutdown(unittest.TestCase):
@@ -117,13 +118,6 @@ class TestTextPluginShutdown(unittest.TestCase):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
         self.shutdown_called = False
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_shutdown_callback_registration(self):
         """Test that shutdown callback can be registered."""
@@ -156,23 +150,12 @@ class TestTextPluginShutdown(unittest.TestCase):
         self.assertTrue(shutdown_event.is_set())
 
 
-class TestTextPluginLifecycle(unittest.TestCase):
+class TestTextPluginLifecycle(EngineTestCase):
     """Test text plugin start/stop lifecycle."""
 
     def setUp(self):
         """Set up test fixtures."""
-        self.engine = AssistantEngine()
-
-        # Start engine
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
+        self.engine = self.start_engine()
 
     def test_start_creates_listener_thread(self):
         """Test that start() creates listener thread."""

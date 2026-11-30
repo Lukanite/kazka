@@ -5,14 +5,13 @@ Note: These tests mock GPIO hardware to work on any system.
 """
 
 import unittest
-import time
-import threading
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import patch
 
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from tests.support import EngineTestCase, settle, wait_until
 from core.engine import AssistantEngine
 
 
@@ -72,17 +71,12 @@ class MockButtonController:
             self._release_callback()
 
 
-class TestButtonInputPlugin(unittest.TestCase):
+class TestButtonInputPlugin(EngineTestCase):
     """Test button input plugin with mocked GPIO."""
 
     def setUp(self):
         """Set up test fixtures."""
-        self.engine = AssistantEngine()
-
-        # Start engine
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
+        self.engine = self.start_engine()
 
         # Track endpoint calls
         self.wake_requests = []
@@ -96,12 +90,6 @@ class TestButtonInputPlugin(unittest.TestCase):
                                        lambda data: self.ptt_starts.append(data))
         self.engine.register_endpoint("voice", "ptt_stopped",
                                        lambda data: self.ptt_stops.append(data))
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
 
     @patch('plugins.inputs.button.button_plugin.ButtonController', MockButtonController)
     def test_button_plugin_initialization(self):
@@ -142,18 +130,15 @@ class TestButtonInputPlugin(unittest.TestCase):
         # Simulate short press (just sets flag, wake happens on release)
         plugin.controller.simulate_short_press()
 
-        # Wait briefly - wake request should NOT be sent yet
-        time.sleep(0.1)
+        # Wake request should NOT be sent yet
+        settle(self.engine)
         self.assertEqual(len(self.wake_requests), 0, "Wake should not trigger on press, only on release")
 
         # Now simulate release - this triggers the wake request
         plugin.controller.simulate_release()
 
-        # Wait for endpoint processing
-        time.sleep(0.2)
-
         # Verify wake request was sent on release
-        self.assertGreaterEqual(len(self.wake_requests), 1)
+        self.assertTrue(wait_until(lambda: self.wake_requests))
         self.assertEqual(self.wake_requests[0]['source'], 'button')
 
         plugin.stop()
@@ -169,11 +154,8 @@ class TestButtonInputPlugin(unittest.TestCase):
         # Simulate hold
         plugin.controller.simulate_hold_start()
 
-        # Wait for endpoint processing
-        time.sleep(0.2)
-
         # Verify PTT start was sent
-        self.assertGreaterEqual(len(self.ptt_starts), 1)
+        self.assertTrue(wait_until(lambda: self.ptt_starts))
         self.assertEqual(self.ptt_starts[0]['source'], 'button')
 
         plugin.stop()
@@ -188,19 +170,14 @@ class TestButtonInputPlugin(unittest.TestCase):
 
         # Simulate hold start first (this clears short press flag)
         plugin.controller.simulate_hold_start()
-        time.sleep(0.1)
-
-        # Clear PTT starts list to only check for stops
-        initial_ptt_starts = len(self.ptt_starts)
+        self.assertTrue(wait_until(lambda: self.ptt_starts))
 
         # Simulate release after hold
         plugin.controller.simulate_release()
 
-        # Wait for endpoint processing
-        time.sleep(0.2)
-
         # Verify PTT stop was sent (not a wake request)
-        self.assertGreaterEqual(len(self.ptt_stops), 1)
+        self.assertTrue(wait_until(lambda: self.ptt_stops))
+        settle(self.engine)
         # Wake requests should still be 0 since this was a hold, not short press
         self.assertEqual(len(self.wake_requests), 0)
 
@@ -213,13 +190,6 @@ class TestLEDOutputPlugin(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_led_plugin_initialization(self):
         """Test LED plugin initializes correctly."""
@@ -286,23 +256,12 @@ class TestLEDOutputPlugin(unittest.TestCase):
                            f"State {state} should map to {expected_pattern}")
 
 
-class TestButtonLEDIntegration(unittest.TestCase):
+class TestButtonLEDIntegration(EngineTestCase):
     """Test button and LED plugins working together."""
 
     def setUp(self):
         """Set up test fixtures."""
-        self.engine = AssistantEngine()
-
-        # Start engine
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
+        self.engine = self.start_engine()
 
     def test_voice_state_updates_led_via_endpoint(self):
         """Test that voice plugin can update LED via endpoint."""
@@ -313,20 +272,14 @@ class TestButtonLEDIntegration(unittest.TestCase):
         led_plugin.led_controller = MockLEDController()
         led_plugin.running = True
 
-        # Register LED endpoint manually (simulating start())
+        # Register LED endpoint manually (simulating start(); returns once registered)
         self.engine.register_endpoint("led", "set_state", led_plugin._on_set_state)
-
-        # Wait for registration
-        time.sleep(0.1)
 
         # Simulate voice plugin sending state update
         self.engine.endpoint_send("led", "set_state", {'state': 'LISTENING'})
 
-        # Wait for processing
-        time.sleep(0.2)
-
         # Verify LED was updated
-        self.assertEqual(led_plugin.led_controller.current_state, "SOLID_FULL")
+        self.assertTrue(wait_until(lambda: led_plugin.led_controller.current_state == "SOLID_FULL"))
 
 
 if __name__ == '__main__':

@@ -6,12 +6,12 @@ Note: These tests mock the actual TTS to avoid audio playback.
 
 import unittest
 import time
-import threading
 
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from tests.support import EngineTestCase, wait_until
 from core.engine import AssistantEngine
 from plugins.outputs.tts_plugin import TTSOutputPlugin
 from plugins.outputs.tts_formatter import format_for_tts
@@ -74,13 +74,6 @@ class TestTTSPluginShouldHandle(unittest.TestCase):
         self.engine = AssistantEngine()
         self.tts_plugin = TTSOutputPlugin(self.engine)
 
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
-
     def test_should_handle_vad_source(self):
         """Test that VAD source is handled."""
         metadata = {'source': 'VAD'}
@@ -128,7 +121,7 @@ class TestTTSPluginShouldHandle(unittest.TestCase):
         self.assertFalse(custom_plugin.should_handle({'source': 'VAD'}))
 
 
-class TestTTSPluginLEDNotification(unittest.TestCase):
+class TestTTSPluginLEDNotification(EngineTestCase):
     """Test TTS plugin sends LED state notifications during speech."""
 
     def setUp(self):
@@ -152,124 +145,82 @@ class TestTTSPluginLEDNotification(unittest.TestCase):
         self.engine.endpoint_send = mock_endpoint_send
 
         # Start engine and plugin
-        self.engine_thread = threading.Thread(target=self.engine.run, daemon=False)
-        self.engine_thread.start()
-        time.sleep(0.1)
+        self.start_engine(self.engine)
+
+        # The TTS plugin only notifies the LED when an LED endpoint exists
+        self.engine.register_endpoint("led", "set_state", lambda data: None)
 
         self.tts_plugin.start()
-        time.sleep(0.1)
+        self.addCleanup(self.tts_plugin.stop)
 
         # Mock the TTS manager's speak method to avoid actual audio
         self.speak_calls = []
-        def mock_speak(text):
+        def mock_speak(text, **playback):
             self.speak_calls.append(text)
             time.sleep(0.05)  # Simulate short speech time
 
         self.tts_plugin.tts_manager.speak = mock_speak
 
-    def tearDown(self):
-        """Clean up after tests."""
-        self.tts_plugin.stop()
+    def led_states(self):
+        return [c['data']['state'] for c in list(self.endpoint_calls)
+                if c['target'] == 'led' and c['endpoint'] == 'set_state']
 
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            self.engine_thread.join(timeout=2.0)
+    def speak_and_wait(self, text, source='VAD'):
+        """Queue text and wait until the plugin has restored the LED afterwards."""
+        expected = self.led_states().count('WAITING') + 1
+        self.tts_plugin.output(text, {'source': source})
+        self.assertTrue(wait_until(lambda: self.led_states().count('WAITING') >= expected),
+                        f"LED never returned to WAITING; states: {self.led_states()}")
 
     def test_led_speaking_state_sent_before_speech(self):
         """Test that LED is set to SPEAKING before TTS starts."""
-        self.endpoint_calls.clear()
+        self.speak_and_wait("Hello world")
 
-        # Queue output (this goes to worker thread)
-        self.tts_plugin.output("Hello world", {'source': 'VAD'})
-
-        # Wait for worker to process
-        time.sleep(0.3)
-
-        # Find LED calls
-        led_calls = [c for c in self.endpoint_calls
-                     if c['target'] == 'led' and c['endpoint'] == 'set_state']
-
-        self.assertGreaterEqual(len(led_calls), 1)
         # First LED call should be SPEAKING
-        self.assertEqual(led_calls[0]['data']['state'], 'SPEAKING')
+        self.assertEqual(self.led_states()[0], 'SPEAKING')
+        self.assertEqual(self.speak_calls, ["Hello world"])
 
     def test_led_waiting_state_sent_after_speech(self):
         """Test that LED is set to WAITING after TTS completes."""
-        self.endpoint_calls.clear()
+        self.speak_and_wait("Hello world")
 
-        # Queue output
-        self.tts_plugin.output("Hello world", {'source': 'VAD'})
-
-        # Wait for worker to process
-        time.sleep(0.3)
-
-        # Find LED calls
-        led_calls = [c for c in self.endpoint_calls
-                     if c['target'] == 'led' and c['endpoint'] == 'set_state']
-
-        self.assertGreaterEqual(len(led_calls), 2)
+        led_states = self.led_states()
+        self.assertGreaterEqual(len(led_states), 2)
         # Last LED call should be WAITING
-        self.assertEqual(led_calls[-1]['data']['state'], 'WAITING')
+        self.assertEqual(led_states[-1], 'WAITING')
 
     def test_led_state_order_speaking_then_waiting(self):
         """Test that LED states are sent in correct order: SPEAKING then WAITING."""
-        self.endpoint_calls.clear()
+        self.speak_and_wait("Test message", source='PTT')
 
-        # Queue output
-        self.tts_plugin.output("Test message", {'source': 'PTT'})
-
-        # Wait for worker to process
-        time.sleep(0.3)
-
-        # Find LED calls in order
-        led_states = [c['data']['state'] for c in self.endpoint_calls
-                      if c['target'] == 'led' and c['endpoint'] == 'set_state']
-
-        self.assertEqual(led_states, ['SPEAKING', 'WAITING'])
+        self.assertEqual(self.led_states(), ['SPEAKING', 'WAITING'])
 
     def test_led_restored_on_tts_error(self):
         """Test that LED is restored to WAITING even if TTS fails."""
-        self.endpoint_calls.clear()
-
         # Make TTS manager throw an exception
-        def failing_speak(text):
+        def failing_speak(text, **playback):
             raise RuntimeError("TTS failed")
 
         self.tts_plugin.tts_manager.speak = failing_speak
 
-        # Queue output
-        self.tts_plugin.output("This will fail", {'source': 'BUTTON'})
-
-        # Wait for worker to process
-        time.sleep(0.3)
-
-        # Find LED calls
-        led_calls = [c for c in self.endpoint_calls
-                     if c['target'] == 'led' and c['endpoint'] == 'set_state']
+        self.speak_and_wait("This will fail", source='BUTTON')
 
         # Should have both SPEAKING (before attempt) and WAITING (after error)
-        led_states = [c['data']['state'] for c in led_calls]
-        self.assertIn('SPEAKING', led_states)
-        self.assertIn('WAITING', led_states)
-        # Last state should be WAITING
-        self.assertEqual(led_states[-1], 'WAITING')
+        self.assertEqual(self.led_states(), ['SPEAKING', 'WAITING'])
 
     def test_no_led_notification_for_empty_text(self):
         """Test that no LED notification is sent for empty text after formatting."""
-        self.endpoint_calls.clear()
-
         # Queue empty text (or text that formats to empty)
         self.tts_plugin.output("", {'source': 'VAD'})
         self.tts_plugin.output("   ", {'source': 'VAD'})
 
-        # Wait for worker to process
-        time.sleep(0.3)
+        # The queue is processed in order, so once this real text has been
+        # spoken the empty items before it have been handled too
+        self.speak_and_wait("Done")
 
-        # Should have no LED calls since text was empty
-        led_calls = [c for c in self.endpoint_calls
-                     if c['target'] == 'led' and c['endpoint'] == 'set_state']
-
-        self.assertEqual(len(led_calls), 0)
+        # Only the real text changed the LED
+        self.assertEqual(self.led_states(), ['SPEAKING', 'WAITING'])
+        self.assertEqual(self.speak_calls, ["Done"])
 
 
 class TestTTSPluginLifecycle(unittest.TestCase):
@@ -278,13 +229,6 @@ class TestTTSPluginLifecycle(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.engine = AssistantEngine()
-
-    def tearDown(self):
-        """Clean up after tests."""
-        if self.engine.running:
-            self.engine.shutdown(save_memories=False)
-            if self.engine.engine_thread:
-                self.engine.engine_thread.join(timeout=2.0)
 
     def test_plugin_initializes_without_tts_manager(self):
         """Test that plugin initializes without TTS manager (lazy init)."""
@@ -297,12 +241,10 @@ class TestTTSPluginLifecycle(unittest.TestCase):
 
         # Start the plugin
         plugin.start()
+        self.addCleanup(plugin.stop)
 
         # TTS manager should now be initialized
         self.assertIsNotNone(plugin.tts_manager)
-
-        # Stop the plugin
-        plugin.stop()
 
     def test_plugin_stop_cleans_up(self):
         """Test that stop() cleans up resources."""
