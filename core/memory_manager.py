@@ -9,11 +9,16 @@ import uuid
 import os
 import shutil
 from datetime import datetime
-from typing import Dict, List, Optional
-from dataclasses import dataclass, asdict
+from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, asdict, fields
 from core.config import config
 from core.llm_interface import LLMInterface, HistoryMessage
 from core.anthropic_llm_interface import AnthropicLLMInterface
+
+
+# Categories the extractor may write. 'conversation' holds session summaries,
+# which sleep writes itself and the extractor never edits.
+FACT_CATEGORIES = ('user_fact', 'preference', 'event', 'project', 'self_fact')
 
 
 @dataclass
@@ -22,13 +27,25 @@ class Memory:
     id: str
     content: str
     category: str  # 'user_fact', 'preference', 'event', 'project', 'conversation', 'self_fact'
-    timestamp: str
+    timestamp: str  # When the fact was observed: the time of the exchange it came from
     importance_score: Optional[float] = None
     access_count: int = 0
+    source: Optional[str] = None  # "<log file>:<line>" of the source exchange, or "<log file>" for summaries
+
+    # Set only on archived memories
+    archived_at: Optional[str] = None
+    archived_reason: Optional[str] = None
+    superseded_by: Optional[str] = None  # id of the memory that replaced this one
 
     def __post_init__(self):
         if not self.id:
             self.id = str(uuid.uuid4())
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'Memory':
+        """Build a Memory from saved data, ignoring fields this version doesn't know."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 class MemoryManager:
@@ -52,7 +69,8 @@ class MemoryManager:
         self.memory_file = memory_file
 
         # Memory storage
-        self.memories: List[Memory] = []  # Long-term stored memories
+        self.memories: List[Memory] = []  # Active memories, injected into the prompt
+        self.archived: List[Memory] = []  # Superseded, retired or culled; kept, never injected
 
         # Directories for conversation logs and memory backups (from config)
         # Set to None in settings to disable either independently
@@ -130,17 +148,21 @@ class MemoryManager:
             if hasattr(self, 'memory_file'):
                 with open(self.memory_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    self.memories = [Memory(**mem_data) for mem_data in data.get('memories', [])]
-                print(f"🧠 Loaded {len(self.memories)} existing memories")
+                    self.memories = [Memory.from_dict(d) for d in data.get('memories', [])]
+                    self.archived = [Memory.from_dict(d) for d in data.get('archived', [])]
+                print(f"🧠 Loaded {len(self.memories)} existing memories ({len(self.archived)} archived)")
             else:
                 print("⚠️ No memory file path set, starting with empty memory")
                 self.memories = []
+                self.archived = []
         except FileNotFoundError:
             print("📝 No existing memories found. Starting fresh!")
             self.memories = []
+            self.archived = []
         except Exception as e:
             print(f"❌ Error loading memories: {e}")
             self.memories = []
+            self.archived = []
 
     @staticmethod
     def derive_conversation_log(history: List[HistoryMessage]) -> List[Dict]:
@@ -197,101 +219,291 @@ class MemoryManager:
         flush()
         return log
 
-    def _extract_from_conversation_log(self, conversation_log: List[Dict]) -> List[Dict]:
+    @staticmethod
+    def _parse_json_object(response: str) -> Optional[Dict]:
         """
-        Extract memories from the entire conversation log at shutdown.
+        Parse a JSON object out of an LLM response that may wrap it in a
+        code fence or stray text.
+
+        Returns:
+            The parsed object, or None if no JSON object could be parsed
+        """
+        if not response:
+            return None
+
+        if "```json" in response:
+            start = response.find("```json") + 7
+            end = response.find("```", start)
+            response = response[start:end]
+        elif "```" in response:
+            start = response.find("```") + 3
+            end = response.find("```", start)
+            response = response[start:end]
+        else:
+            start = response.find('{')
+            end = response.rfind('}') + 1
+            if start != -1 and end > start:
+                response = response[start:end]
+
+        response = response.strip()
+        try:
+            result = json.loads(response)
+        except json.JSONDecodeError as e:
+            print(f"⚠️ JSON parsing failed: {e}")
+            print(f"Response was: '{response[:500]}'")
+            return None
+
+        return result if isinstance(result, dict) else None
+
+    @staticmethod
+    def _format_exchange_time(timestamp: Optional[str]) -> str:
+        """Format an exchange timestamp like "Sat 2026-11-28 14:03", or "" if unparseable."""
+        try:
+            return datetime.fromisoformat(timestamp).strftime("%a %Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            return ""
+
+    def _format_numbered_conversation(self, conversation_log: List[Dict]) -> str:
+        """Format exchanges as e1, e2, ... with their times, so operations can cite them."""
+        lines = []
+        for number, entry in enumerate(conversation_log, start=1):
+            when = self._format_exchange_time(entry.get('timestamp'))
+            lines.append(f"[e{number}] ({when})" if when else f"[e{number}]")
+            lines.append(f"User: {entry['user_input']}")
+            lines.append(f"{config.assistant.name}: {entry.get('assistant_response', '')}")
+            lines.append("")  # Empty line for readability
+        return "\n".join(lines)
+
+    def _extract_from_conversation_log(self, conversation_log: List[Dict]) -> Tuple[List[Dict], Dict[str, Memory]]:
+        """
+        Ask the LLM how a conversation should change the memory bank.
+
+        Existing fact memories are shown with short codes (m1, m2, ...) so the
+        LLM can name the ones to update, merge or retire. Conversation
+        summaries are left out: they record what happened and aren't edited.
 
         Args:
             conversation_log: Derived list of {user_input, assistant_response, timestamp} dicts
 
         Returns:
-            List of extracted memory items
+            (operations, code_to_memory). The operations are dicts exactly as
+            the LLM returned them; _apply_operations validates them.
         """
         if not conversation_log:
-            return []
+            return [], {}
 
-        # Format conversation for LLM analysis
-        conversation_lines = []
-        for entry in conversation_log:
-            conversation_lines.append(f"User: {entry['user_input']}")
-            conversation_lines.append(f"{config.assistant.name}: {entry.get('assistant_response', entry.get('kazka_response', ''))}")
-            conversation_lines.append("")  # Empty line for readability
+        facts = [m for m in self.memories if m.category in FACT_CATEGORIES]
+        code_to_memory = {f"m{i}": m for i, m in enumerate(facts, start=1)}
 
-        conversation_text = "\n".join(conversation_lines)
+        existing_memories_text = "\n".join(
+            f"{code} [{m.category}, {self._get_relative_time(m.timestamp) or 'today'}]: {m.content}"
+            for code, m in code_to_memory.items()
+        ) or "(none yet)"
 
-        print(f"🧠 Analyzing conversation with {len(conversation_log)} exchanges and {len(self.memories)} existing memories...")
+        print(f"🧠 Analyzing conversation with {len(conversation_log)} exchanges and {len(facts)} existing memories...")
 
-        # Format existing memories for the prompt
-        existing_memories_text = ""
-        if self.memories:
-            existing_memories_text = "\n".join([
-                f"- {m.content} ({m.category})"
-                for m in self.memories
-            ])
-
-        # Use safe string replacement to avoid format placeholder issues
-        prompt = self.prompts['memory_extraction'].replace("{existing_memories}", existing_memories_text).replace("{conversation_text}", conversation_text)
+        # Use safe string replacement to avoid format placeholder issues.
+        # The template's own placeholder goes first, so text inside memories
+        # or the conversation is never mistaken for one.
+        prompt = self.prompts['memory_extraction'] \
+            .replace("{assistant_name}", config.assistant.name) \
+            .replace("{existing_memories}", existing_memories_text) \
+            .replace("{conversation_text}", self._format_numbered_conversation(conversation_log))
 
         # Debug: Print the full request being sent
-        print(f"\n📤 MEMORY EXTRACTION REQUEST TO LLM:")
+        print(f"\n📤 MEMORY UPDATE REQUEST TO LLM:")
         print("=" * 60)
         print(f"Conversation exchanges: {len(conversation_log)}")
-        print(f"Existing memories: {len(self.memories)}")
+        print(f"Existing memories: {len(facts)}")
         print(f"Prompt length: {len(prompt)} characters")
         print(f"\n--- PROMPT CONTENT ---")
         print(prompt)
         print("=" * 60)
 
-        # Use chat completions API to extract memories
         response = self.llm.query_chat_for_task(prompt)
-        print(f"\n🔍 LLM batch extraction response: '{response[:200] if response else 'EMPTY'}...'")
+        print(f"\n🔍 LLM memory update response: '{response[:200] if response else 'EMPTY'}...'")
 
-        # Handle empty response
         if not response or not response.strip():
             print("⚠️ Empty response from LLM during memory extraction")
-            return []
+            return [], code_to_memory
 
-        # Parse the JSON response
-        try:
-            # Clean up the response - sometimes LLMs add extra text or markdown
-            if "```json" in response:
-                # Extract JSON from code block
-                start = response.find("```json") + 7
-                end = response.find("```", start)
-                response = response[start:end].strip()
-            elif "```" in response:
-                # Extract JSON from code block without language specifier
-                start = response.find("```") + 3
-                end = response.find("```", start)
-                response = response[start:end].strip()
-            else:
-                # Extract JSON from response - look for the first { and last }
-                start = response.find('{')
-                end = response.rfind('}') + 1
-                if start != -1 and end > start:
-                    response = response[start:end]
+        result = self._parse_json_object(self._remove_thinking_blocks(response))
+        if result is None:
+            return [], code_to_memory
 
-            response = response.strip()
+        operations = result.get('operations')
+        if operations is None and isinstance(result.get('extracted'), list):
+            # A custom prompt still in the older add-only format
+            operations = [{'op': 'add', **item} for item in result['extracted'] if isinstance(item, dict)]
 
-            print(f"🔍 Complete JSON to parse: {response}")
+        if not isinstance(operations, list):
+            print("⚠️ Memory update response has no 'operations' list")
+            return [], code_to_memory
 
-            result = json.loads(response)
-            return result.get('extracted', [])
+        return operations, code_to_memory
 
-        except json.JSONDecodeError as e:
-            print(f"⚠️ Memory extraction JSON parsing failed: {e}")
-            print(f"Full LLM response was: '{response[:500]}'")
-            return []
-
-    
-    def process_and_save(self, history: List[HistoryMessage]):
+    @staticmethod
+    def _exchange_index(reference: Any, count: int) -> Optional[int]:
         """
-        Extract memories from the LLM conversation history and save to file.
-        Creates conversation summaries and manages memory limits.
-        Called during shutdown.
+        Turn an exchange reference like "e4" (or 4) into a 0-based index.
+
+        Returns:
+            The index, or None if the reference is missing or out of range
+        """
+        if isinstance(reference, bool):
+            return None
+        if isinstance(reference, int):
+            number = reference
+        elif isinstance(reference, str):
+            match = re.fullmatch(r'\s*e?(\d+)\s*', reference, re.IGNORECASE)
+            if not match:
+                return None
+            number = int(match.group(1))
+        else:
+            return None
+        return number - 1 if 1 <= number <= count else None
+
+    def _apply_operations(self, operations: List[Dict], code_to_memory: Dict[str, Memory],
+                          conversation_log: List[Dict], log_name: Optional[str]):
+        """
+        Apply the extractor's add/update/merge/retire operations to the bank.
+
+        Updated, merged and retired memories move to self.archived instead of
+        being deleted, with superseded_by pointing at their replacement.
+        Invalid operations are skipped with a warning: an unknown op, missing
+        content, an invalid category, an unknown code, or a code an earlier
+        operation already used.
+
+        Args:
+            operations: Operation dicts as returned by the LLM
+            code_to_memory: Short codes shown to the LLM, mapped to their memories
+            conversation_log: The exchanges the operations cite as e1, e2, ...
+            log_name: File name of the saved conversation log, used for sources
+        """
+        now = datetime.now().isoformat()
+        used_codes = set()
+        added: List[Memory] = []
+        archived_ids = set()
+
+        def observed(op: Dict) -> Tuple[str, Optional[str]]:
+            """Timestamp and source of the exchange an operation cites, if any."""
+            index = self._exchange_index(op.get('exchange'), len(conversation_log))
+            if index is None:
+                return now, None
+            timestamp = conversation_log[index].get('timestamp') or now
+            return timestamp, (f"{log_name}:{index}" if log_name else None)
+
+        def claim(codes: Any) -> Optional[List[Memory]]:
+            """The memories for these codes, or None if any is unknown, repeated or already used."""
+            if (not isinstance(codes, list) or not codes
+                    or any(not isinstance(c, str) or c not in code_to_memory or c in used_codes for c in codes)
+                    or len(set(codes)) != len(codes)):
+                return None
+            used_codes.update(codes)
+            return [code_to_memory[c] for c in codes]
+
+        def archive(memory: Memory, reason: str, superseded_by: Optional[str] = None):
+            memory.archived_at = now
+            memory.archived_reason = reason
+            memory.superseded_by = superseded_by
+            self.archived.append(memory)
+            archived_ids.add(memory.id)
+
+        def skip(op: Any, why: str):
+            print(f"⚠️ Skipping memory operation ({why}): {op}")
+
+        for op in operations:
+            if not isinstance(op, dict):
+                skip(op, "not an object")
+                continue
+
+            kind = op.get('op')
+            content = op.get('content')
+            content = content.strip() if isinstance(content, str) else ""
+            category = op.get('category')
+
+            if kind == 'add':
+                if not content or category not in FACT_CATEGORIES:
+                    skip(op, "needs content and a valid category")
+                    continue
+                timestamp, source = observed(op)
+                memory = Memory(id="", content=content, category=category,
+                                timestamp=timestamp, source=source)
+                added.append(memory)
+                print(f"🧠 New memory: {category} - {content}")
+
+            elif kind == 'update':
+                if not content:
+                    skip(op, "needs content")
+                    continue
+                targets = claim([op.get('id')])
+                if targets is None:
+                    skip(op, "unknown or already used id")
+                    continue
+                old = targets[0]
+                if content == old.content:
+                    continue
+                timestamp, source = observed(op)
+                memory = Memory(id="", content=content,
+                                category=category if category in FACT_CATEGORIES else old.category,
+                                timestamp=timestamp, source=source,
+                                importance_score=old.importance_score,
+                                access_count=old.access_count)
+                added.append(memory)
+                archive(old, "updated", memory.id)
+                print(f"✏️  Updated memory: {old.content} → {content}")
+
+            elif kind == 'merge':
+                ids = op.get('ids')
+                if not content or not isinstance(ids, list) or len(ids) < 2:
+                    skip(op, "needs content and at least two ids")
+                    continue
+                targets = claim(ids)
+                if targets is None:
+                    skip(op, "unknown, repeated or already used id")
+                    continue
+                if self._exchange_index(op.get('exchange'), len(conversation_log)) is not None:
+                    timestamp, source = observed(op)
+                else:
+                    timestamp, source = max(m.timestamp for m in targets), None
+                memory = Memory(id="", content=content,
+                                category=category if category in FACT_CATEGORIES else targets[0].category,
+                                timestamp=timestamp, source=source,
+                                access_count=sum(m.access_count for m in targets))
+                added.append(memory)
+                for old in targets:
+                    archive(old, "merged", memory.id)
+                print(f"🔗 Merged {len(targets)} memories into: {content}")
+
+            elif kind == 'retire':
+                targets = claim([op.get('id')])
+                if targets is None:
+                    skip(op, "unknown or already used id")
+                    continue
+                reason = op.get('reason')
+                reason = reason.strip() if isinstance(reason, str) and reason.strip() else "no longer true"
+                archive(targets[0], f"retired: {reason}")
+                print(f"📦 Retired memory: {targets[0].content} ({reason})")
+
+            else:
+                skip(op, "unknown op")
+
+        if archived_ids:
+            self.memories = [m for m in self.memories if m.id not in archived_ids]
+        self.memories.extend(added)
+
+    def process_and_save(self, history: List[HistoryMessage], log_path: Optional[str] = None):
+        """
+        Update the memory bank from the LLM conversation history and save it.
+
+        Applies the extractor's add/update/merge/retire operations, adds a
+        conversation summary, then enforces category limits. Called during
+        sleep and shutdown.
 
         Args:
             history: LLM conversation history; an exchange-pair log is derived from it
+            log_path: The conversation log saved from this same history, if any.
+                New memories point into it as "<file>:<line>" sources.
         """
         conversation_log = self.derive_conversation_log(history)
 
@@ -303,41 +515,27 @@ class MemoryManager:
             # Backup the current memory file BEFORE making any modifications
             self._backup_memories_to_log()
 
-            # Extract memories from conversation log
-            extracted_items = self._extract_from_conversation_log(conversation_log)
+            log_name = os.path.basename(log_path) if log_path else None
 
-            # Convert extracted items to Memory objects
-            new_memories = []
-            for item in extracted_items:
-                memory = Memory(
-                    id="",  # Will be generated in __post_init__
-                    content=item.get('content', ''),
-                    category=item.get('category', 'conversation'),
-                    timestamp=datetime.now().isoformat()
-                )
-                new_memories.append(memory)
-                print(f"🧠 New memory extracted: {memory.category} - {memory.content}")
-
-            # Create a conversation summary if there were any exchanges
             if conversation_log:
+                operations, code_to_memory = self._extract_from_conversation_log(conversation_log)
+                self._apply_operations(operations, code_to_memory, conversation_log, log_name)
+
                 print("📝 Creating conversation summary...")
                 conversation_summary = self._create_conversation_summary(conversation_log)
                 if conversation_summary:
-                    summary_memory = Memory(
+                    self.memories.append(Memory(
                         id="",
                         content=conversation_summary,
                         category="conversation",
-                        timestamp=datetime.now().isoformat()
-                    )
-                    new_memories.append(summary_memory)
+                        timestamp=conversation_log[-1].get('timestamp') or datetime.now().isoformat(),
+                        source=log_name
+                    ))
                     print(f"📝 Conversation summary created: {conversation_summary}")
 
-            if not new_memories and not self.memories:
+            if not self.memories and not self.archived:
                 print("🧠 No new memories extracted from conversation")
                 return
-
-            # Add new memories to existing ones
-            self.memories.extend(new_memories)
 
             # Apply category-based memory limits with intelligent ranking
             self._manage_memory_limits()
@@ -345,7 +543,7 @@ class MemoryManager:
             # Save to file
             self._save_to_file()
 
-            print(f"✅ Processed and saved {len(self.memories)} memories")
+            print(f"✅ Processed and saved {len(self.memories)} memories ({len(self.archived)} archived)")
 
         except Exception as e:
             print(f"❌ Error processing memories: {e}")
@@ -468,11 +666,15 @@ class MemoryManager:
                 # Identify memories being forgotten (culled)
                 forgotten_memories = [m for m in category_memories if m.id not in selected_set]
 
-                # Print what's being forgotten
+                # Move what's being forgotten to the archive
                 if forgotten_memories:
-                    print(f"🗑️  Forgetting {len(forgotten_memories)} {category} memories:")
+                    print(f"📦 Archiving {len(forgotten_memories)} {category} memories over the limit:")
+                    archived_at = datetime.now().isoformat()
                     for memory in forgotten_memories:
                         print(f"      • {memory.content}")
+                        memory.archived_at = archived_at
+                        memory.archived_reason = f"over the {category} limit"
+                        self.archived.append(memory)
 
                 final_memories.extend(selected_memories)
                 print(f"✅ Kept {len(selected_memories)} most important {category} memories")
@@ -515,40 +717,14 @@ class MemoryManager:
 
             response = self.llm.query_chat_for_task(ranking_prompt)
 
-            # Parse the JSON response
-            try:
-                # Clean up the response - sometimes LLMs add extra text or markdown
-                if "```json" in response:
-                    # Extract JSON from code block
-                    start = response.find("```json") + 7
-                    end = response.find("```", start)
-                    response = response[start:end].strip()
-                elif "```" in response:
-                    # Extract JSON from code block without language specifier
-                    start = response.find("```") + 3
-                    end = response.find("```", start)
-                    response = response[start:end].strip()
-                else:
-                    # Extract JSON from response - look for the first { and last }
-                    start = response.find('{')
-                    end = response.rfind('}') + 1
-                    if start != -1 and end > start:
-                        response = response[start:end]
-
-                response = response.strip()
-
-                print(f"🔍 Ranking JSON to parse: {response}")
-
-                result = json.loads(response)
-                ranked_codes = result.get('ranked', [])
-
-                return {"ranked": ranked_codes, "code_to_id": code_to_id}
-
-            except json.JSONDecodeError as e:
-                print(f"⚠️ Memory ranking JSON parsing failed: {e}")
-                print(f"⚠️ Response was: {response[:200]}")
+            print(f"🔍 Ranking response: {response}")
+            result = self._parse_json_object(response)
+            if result is None:
+                print("⚠️ Memory ranking JSON parsing failed")
                 # Return empty selection to let caller decide (caller will keep originals)
                 return {"ranked": [], "code_to_id": code_to_id}
+
+            return {"ranked": result.get('ranked', []), "code_to_id": code_to_id}
 
         except Exception as e:
             print(f"❌ Memory ranking error: {e}")
@@ -696,15 +872,23 @@ class MemoryManager:
             print(f"⚠️ Warning: Failed to backup memories: {e}")
 
     def _save_to_file(self):
-        """Save memories to JSON file."""
+        """
+        Save active and archived memories to the JSON file.
+
+        Writes to a temporary file first and swaps it in, so a crash mid-write
+        can't leave a truncated memory bank behind.
+        """
         try:
             data = {
                 'memories': [asdict(memory) for memory in self.memories],
+                'archived': [asdict(memory) for memory in self.archived],
                 'last_updated': datetime.now().isoformat()
             }
 
-            with open(self.memory_file, 'w', encoding='utf-8') as f:
+            temp_path = f"{self.memory_file}.tmp"
+            with open(temp_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(temp_path, self.memory_file)
 
         except Exception as e:
             print(f"❌ Error saving memories: {e}")
@@ -992,8 +1176,9 @@ class MemoryManager:
             print(f"  [{memory.category}] {memory.content}")
 
     def clear_all_memories(self):
-        """Clear all stored memories."""
+        """Clear all stored memories, archived ones included."""
         self.memories = []
+        self.archived = []
         try:
             if hasattr(self, 'memory_file'):
                 if os.path.exists(self.memory_file):

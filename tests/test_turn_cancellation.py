@@ -548,7 +548,7 @@ class EngineEditTests(EngineTurnTestCase):
         seen = []
         self.engine.memory_manager.save_conversation_log = lambda history: seen.append(
             [m.content for m in history]) or None
-        self.engine.memory_manager.process_and_save = lambda history: None
+        self.engine.memory_manager.process_and_save = lambda history, log_path=None: None
         self.engine._rebuild_fresh_context = lambda: self.engine.conversation_manager.clear_history()
 
         self.output.cancel_result = TurnEdit(reply_id, "Long story. ")

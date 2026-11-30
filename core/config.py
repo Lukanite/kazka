@@ -26,9 +26,14 @@ class AssistantConfig:
     _system_prompt: str = ""  # Internal cache for the loaded prompt template
     # Thinking mode settings
     enable_thinking_mode: bool = False  # Toggle to enable thinking mode (disabled by default for faster responses)
-    # Token limits for LLM responses (None = server default)
-    max_chat_tokens: Optional[int] = None  # Limit for conversation queries
-    max_task_tokens: Optional[int] = None  # Limit for background tasks (memory, summarization, etc.)
+    # Token limit for a conversation reply's answer (None = server default).
+    # Background memory tasks have their own limit: [memory] max_task_tokens.
+    max_chat_tokens: Optional[int] = None
+    # Tokens of thinking allowed on top of max_chat_tokens when thinking is on,
+    # so the request's max_tokens is max_chat_tokens + thinking_budget.
+    # Anthropic enforces it (minimum 1024); OpenAI-compatible servers only
+    # get the extra max_tokens headroom.
+    thinking_budget: int = 4096
 
     @staticmethod
     def _apply_substitutions(template: str, **kwargs) -> str:
@@ -253,6 +258,14 @@ class MemoryConfig:
     # Number of previous conversation exchanges to include in system prompt on startup
     resume_history_count: int = 3
 
+    # Background memory tasks (extraction, ranking, summaries), separate from
+    # the conversation's [assistant] settings
+    enable_thinking_mode: bool = False  # Let the LLM think before answering memory tasks
+    # Token limit for a memory task's answer (None = fall back to max_chat_tokens)
+    max_task_tokens: Optional[int] = 2048
+    # Tokens of thinking allowed on top of max_task_tokens when thinking is on
+    thinking_budget: int = 8192
+
     def get_prompt_file(self, prompt_name: str) -> str:
         """Get the full path to a prompt file."""
         return f"{self.prompts_dir}/{prompt_name}.txt"
@@ -394,6 +407,10 @@ class Config:
                 if 'system_prompt' in assistant_data:
                     self.assistant.set_system_prompt(assistant_data['system_prompt'])
                     del assistant_data['system_prompt']
+                if 'max_task_tokens' in assistant_data:
+                    print("⚠️ [assistant] max_task_tokens is no longer used; set "
+                          "max_task_tokens under [memory] instead "
+                          f"(using {self.memory.max_task_tokens} unless [memory] sets it)")
                 self._update_dataclass(self.assistant, assistant_data)
 
             # Load each configuration section
@@ -494,7 +511,7 @@ class Config:
         lines.append(f'character_prompt_file = {v(a.character_prompt_file)}')
         lines.append(f'enable_thinking_mode = {v(a.enable_thinking_mode)}')
         lines.append(f'max_chat_tokens = {v(a.max_chat_tokens)}')
-        lines.append(f'max_task_tokens = {v(a.max_task_tokens)}')
+        lines.append(f'thinking_budget = {v(a.thinking_budget)}')
 
         lines.append("\n[network]")
         lines.append(f'api_url = {v(n.api_url)}')
@@ -561,6 +578,9 @@ class Config:
         lines.append(f'conversation_log_dir = {v(m.conversation_log_dir)}')
         lines.append(f'memory_backup_dir = {v(m.memory_backup_dir)}')
         lines.append(f'resume_history_count = {v(m.resume_history_count)}')
+        lines.append(f'enable_thinking_mode = {v(m.enable_thinking_mode)}')
+        lines.append(f'max_task_tokens = {v(m.max_task_tokens)}')
+        lines.append(f'thinking_budget = {v(m.thinking_budget)}')
 
         lines.append("\n[web]")
         lines.append(f'enabled = {v(wb.enabled)}')

@@ -1,19 +1,36 @@
-Extract important information from this conversation that should be remembered for future conversations.
+Update the long-term memory bank using this conversation. Add what is new, and correct or remove what the conversation shows is out of date.
 
-EXISTING MEMORIES (avoid duplicates):
+EXISTING MEMORIES (code [category, when recorded]: content):
 {existing_memories}
 
-CONVERSATION TO ANALYZE:
+CONVERSATION (each exchange is numbered e1, e2, ...):
 {conversation_text}
 
-Extract NEW important information not already in existing memories in JSON format.
+Return a list of operations. Each one is one of:
+- add: a new fact worth remembering. Fields: content, category, exchange.
+- update: an existing memory is about the right thing but is now wrong or incomplete (the user moved, changed jobs, gave more detail). Fields: id, content, exchange. The content is the whole corrected memory, not just the change.
+- merge: two or more existing memories say the same thing or belong together. Fields: ids, content, category.
+- retire: an existing memory is no longer true and nothing replaces it (a finished project, a cancelled plan), or the user asked {assistant_name} to forget it. Fields: id, reason.
 
+Rules:
+- Only touch an existing memory when the conversation gives a reason to. Return no operation for memories that are still fine.
+- Do not add something an existing memory already covers. If the conversation adds detail to it, update it instead.
+- Use each existing memory code in at most one operation.
+- "exchange" is the exchange the information came from, such as "e4".
+- Write each memory as a self-contained sentence that will still make sense months from now. Use absolute dates when the conversation makes them clear.
+
+What is worth remembering:
 User information: names, jobs, preferences, important dates, projects, personal details
 Assistant information: things learned about herself, preferences, experiences, skills, opinions
 
 Valid "category" options: user_fact, preference, event, project, self_fact
 
-Your response must be ONLY a valid JSON object. Do not include any additional text or explanation.
+Your response must be ONLY a valid JSON object. Do not include any additional text or explanation. If nothing should change, return {"operations": []}.
 
 Example response format:
-{"extracted": [{"content": "The user's name is <name>.", "category": "user_fact"}]}
+{"operations": [
+  {"op": "add", "content": "The user's sister is named <name>.", "category": "user_fact", "exchange": "e3"},
+  {"op": "update", "id": "m4", "content": "The user works as a nurse at <hospital>.", "exchange": "e7"},
+  {"op": "merge", "ids": ["m2", "m9"], "content": "The user prefers short answers in the morning.", "category": "preference"},
+  {"op": "retire", "id": "m5", "reason": "The user finished the kitchen renovation."}
+]}

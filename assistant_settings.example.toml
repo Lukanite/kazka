@@ -19,8 +19,8 @@ name = "Kazka"
 system_prompt_file = "prompts/system_prompt.txt"
 character_prompt_file = "prompts/character_prompt.txt"
 enable_thinking_mode = false
-max_chat_tokens = 1024
-max_task_tokens = 4096
+max_chat_tokens = 1024         # Limit for a reply's answer
+thinking_budget = 4096         # Thinking allowed on top of the answer when thinking is on
 
 
 # ============================================================
@@ -173,6 +173,10 @@ max_conversation = 5
 conversation_log_dir = "log"
 memory_backup_dir = "log"
 resume_history_count = 3
+# Background memory tasks (extraction, ranking, summaries) during sleep
+enable_thinking_mode = false   # Let the LLM think before answering memory tasks
+max_task_tokens = 2048         # Limit for each task's answer
+thinking_budget = 8192         # Thinking allowed on top of the answer when thinking is on
 
 
 [console]

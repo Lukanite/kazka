@@ -19,7 +19,7 @@ What ended up coming out of it was a modular, naturally learning virtual assista
 ## Features
 
 1. A truly **Personalized** assistant: Bored of compliant assistants that do anything you ask? Swap out a single prompt file to add sass or any other personality you can think!
-2. A **Learning** assistant that doesn't get overwhelmed: Uses your assistant's personality and LLM itself to remember facts and details across conversations, without going insane from context! Automatically creates memories and forgets the least important ones so the assistant can learn about you and stay up to date with what's happening.
+2. A **Learning** assistant that doesn't get overwhelmed: Uses your assistant's personality and LLM itself to remember facts and details across conversations, without going insane from context! Automatically creates memories, corrects or retires ones that go out of date, and sets aside the least important ones so the assistant can learn about you and stay up to date with what's happening. Nothing is thrown away: replaced and set-aside memories are kept in an archive in the memory file, each linked to what replaced it.
 2. **Local Data**: You're fully in control of the data that your assistant remembers about you! Look into its internal memorization processes, current memory, and conversation logs (and even tweak them, if you wish).
 3. Can run **fully locally**: Running on a decently powerful machine? Do everything on-device (STT, LLM Inference, TTS) for complete privacy or delegate portions of it to other servers (Anthropic and OpenAI API compatible)
 4. **Modular Plugins & Tools**: A manifest-driven plugin system. Add a class, register one line in `kazka_plugins.py` or `kazka_tools.py`, and you're done — no edits to the engine or entry point. Plugins can publish typed resources for other plugins or LLM tools to consume.
@@ -65,12 +65,31 @@ system_prompt_file = "prompts/system_prompt.txt"
 character_prompt_file = "prompts/character_prompt.txt"
 enable_thinking_mode = false
 max_chat_tokens = 1024
-max_task_tokens = 4096
+thinking_budget = 4096
 ```
 
 - **`name`**: Your assistant's name — used in console output, memory display, and conversation logs
 - **`system_prompt_file`**: Path to a text file defining your assistant's personality and behavior
-- **`enable_thinking_mode`**: Enable LLM chain-of-thought reasoning (slower but more capable)
+- **`enable_thinking_mode`**: Enable LLM chain-of-thought reasoning in conversation (slower but more capable)
+- **`max_chat_tokens`**: Token limit for a reply's answer
+- **`thinking_budget`**: Tokens of thinking allowed on top of the answer when thinking is on. Requests then ask for `max_chat_tokens + thinking_budget` in total (5120 above). Anthropic's API enforces the budget (minimum 1024); OpenAI-compatible servers just get the extra room and decide how long to think themselves
+
+### Memory Tasks
+
+Forming memories during sleep runs as separate background LLM tasks, with their own settings in the `memory` section:
+
+```toml
+[memory]
+enable_thinking_mode = false
+max_task_tokens = 2048
+thinking_budget = 8192
+```
+
+- **`enable_thinking_mode`**: Let the LLM think before answering memory tasks. Off by default, and it is switched off explicitly, since some providers think unless told not to
+- **`max_task_tokens`**: Token limit for each memory task's answer
+- **`thinking_budget`**: Tokens of thinking allowed on top of the answer when thinking is on, as in `[assistant]` (10240 in total above)
+
+Background tasks always stream, so `[network] read_timeout_seconds` only fails a task when the server goes silent for that long, not when a long answer is still arriving.
 
 ### Network / API
 

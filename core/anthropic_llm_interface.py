@@ -204,12 +204,14 @@ class AnthropicLLMInterface(LLMInterface):
             payload["tools"] = self._convert_openai_tools_to_anthropic(tools)
             payload["tool_choice"] = {"type": "auto"}
 
-        # Add thinking mode configuration if available
+        # Add thinking mode configuration if available. max_tokens covers
+        # thinking too, so the budget goes on top of the answer limit.
         if config.assistant.enable_thinking_mode:
             payload["thinking"] = {
                 "type": "enabled",
-                "budget_tokens": 8192
+                "budget_tokens": config.assistant.thinking_budget
             }
+            payload["max_tokens"] += config.assistant.thinking_budget
 
         # Merge user-supplied passthrough params last so they can override defaults
         if config.network.extra_body:
@@ -507,46 +509,25 @@ class AnthropicLLMInterface(LLMInterface):
             yield from self._handle_complete_response(payload)
 
 
-    def query_chat_for_task(self, prompt: str, max_tokens: Optional[int] = None) -> str:
+    def _apply_task_limits(self, payload: Dict[str, Any], answer_tokens: Optional[int]):
         """
-        One-shot LLM query for background tasks (memory extraction, ranking, etc.).
+        Set max_tokens and thinking on a background task payload from the
+        [memory] settings, replacing the conversation's.
 
-        Overrides parent to use Anthropic-specific format (system prompt as top-level field).
-        Disables thinking mode for background tasks to save tokens.
-
-        Args:
-            prompt: Direct prompt to send to the model
-            max_tokens: Maximum tokens to generate (overrides config.assistant.max_task_tokens)
-
-        Returns:
-            LLM's response text
+        Overrides parent to use Anthropic's thinking field, where max_tokens
+        covers thinking too: it becomes the answer limit plus thinking_budget.
+        Off is sent as {"type": "disabled"} rather than by leaving the field
+        out, because some providers (GLM on z.ai) think by default when it's
+        missing.
         """
-        print(f"   [Brain Anthropic] Sending chat completion for background task...")
-
-        try:
-            # Use _build_query_payload which handles Anthropic format correctly
-            payload = self._build_query_payload(prompt, conversation_history=None, tools=None)
-            payload["stream"] = False
-
-            # Override max_tokens for this task
-            effective_max_tokens = max_tokens if max_tokens is not None else config.assistant.max_task_tokens
-            if effective_max_tokens is not None:
-                payload["max_tokens"] = effective_max_tokens
-
-            # Disable thinking mode for background tasks (saves tokens and improves speed)
-            if "thinking" in payload:
-                del payload["thinking"]
-
-            accumulated_content = ""
-            for event in self._handle_complete_response(payload):
-                if isinstance(event, ContentChunk):
-                    accumulated_content += event.content
-
-            return accumulated_content.strip() if accumulated_content else ''
-
-        except Exception as e:
-            print(f"   ❌ Chat completion task error: {e}")
-            return ''
+        answer_tokens = answer_tokens or 1024  # Anthropic requires max_tokens
+        if config.memory.enable_thinking_mode:
+            budget = config.memory.thinking_budget
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            payload["max_tokens"] = answer_tokens + budget
+        else:
+            payload["thinking"] = {"type": "disabled"}
+            payload["max_tokens"] = answer_tokens
 
     def warmup_cache(self, tools=None, test_message: str = "Hello, this is a warmup query to preload the system prompt.") -> bool:
         """
