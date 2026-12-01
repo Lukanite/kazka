@@ -91,6 +91,38 @@ thinking_budget = 8192
 
 Background tasks always stream, so `[network] read_timeout_seconds` only fails a task when the server goes silent for that long, not when a long answer is still arriving.
 
+### Memory Recall
+
+With recall on, Kazka gets a short `[RECALL]` note on each user turn: the few stored memories that best match what was just said, from active memories and from those archived only for being over a category limit. The note rides on the user message, so the cached system prompt never changes. Memories already in the system prompt are left out. Recall uses the same local embedding model as conversation search, so it makes no extra LLM call.
+
+```toml
+[recall]
+enabled = false
+max_items = 5
+max_tokens = 250
+min_score = 0.35
+recency_weight = 0.15
+```
+
+- **`enabled`**: Off by default until it has been measured on your own memories
+- **`max_items`** and **`max_tokens`**: The most memories, and roughly the most tokens, one note may hold
+- **`min_score`**: How close a memory must be to the user's words to be recalled. Higher means fewer, surer recalls
+- **`recency_weight`**: How much a recent memory is favoured over an older one that matches as well
+
+During sleep, the memory update also marks each recalled memory as used, ignored or contradicted. Used ones count toward `access_count`; a recalled memory the conversation shows is wrong is corrected or retired, so it stops coming back.
+
+To check recall on a made-up memory bank with known answers, without an LLM:
+
+```bash
+python -m utils.recall_eval --sweep
+```
+
+It reports how often the answer is in front of Kazka with today's memory bank alone and with recall added, how many recalled items were relevant, how often turns that need nothing stay silent, and the embedding time per turn.
+
+### Self-wake Timers
+
+Timers Kazka schedules for herself are saved to `scheduled_wakes.json` (`[scheduler] timers_file`) with their reasons, so they survive a restart. A timer that came due while Kazka was off fires shortly after startup, and Kazka is told when it was due.
+
 ### Network / API
 
 The `network` section handles LLM API connectivity:
@@ -149,6 +181,8 @@ A custom `Kazka.onnx` wake word model is included. You can train your own using 
 │   ├── llm_interface.py     # LLM communication (OpenAI-compatible)
 │   ├── anthropic_llm_interface.py  # LLM communication (Anthropic)
 │   ├── memory_manager.py    # Persistent memory system
+│   ├── recall.py            # Per-turn memory recall
+│   ├── embedder.py          # Shared sentence embedder
 │   └── tool_manager.py      # Tool registry + execution
 ├── plugins/
 │   ├── kazka_plugins.py     # Plugin manifest (where new plugins are registered)

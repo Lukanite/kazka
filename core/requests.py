@@ -230,10 +230,14 @@ class WakeRequest(EngineRequest):
     timer_id: str = ""
     delay_description: str = ""
     reason: str = ""
+    # ISO time the wake was due, set when it fires late because Kazka
+    # wasn't running then (a timer restored after a restart)
+    missed_due_at: str = ""
 
     def execute(self, engine: 'AssistantEngine') -> None:
         """Handle wake-up on the engine thread."""
-        engine._wake_internal(self.timer_id, self.delay_description, self.reason)
+        engine._wake_internal(self.timer_id, self.delay_description, self.reason,
+                              missed_due_at=self.missed_due_at)
         return None
 
 

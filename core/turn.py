@@ -227,6 +227,9 @@ class ActiveTurn:
     grace_timer: Optional[threading.Timer] = None
     # Text actually broadcast to outputs, per message_id, in broadcast order
     broadcast: Dict[str, str] = field(default_factory=dict)
+    # The user message to attach recalled memories to before the first LLM
+    # call (set when per-turn recall is on)
+    recall_for: Optional[HistoryMessage] = None
 
 
 # ============================================================================

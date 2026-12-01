@@ -40,12 +40,21 @@ def ops(*operations):
 
 
 def history(*exchanges):
-    """HistoryMessages for (user_text, reply, timestamp) exchanges."""
+    """
+    HistoryMessages for (user_text, reply, timestamp) exchanges. A fourth
+    item lists the memories recalled for that exchange.
+    """
     messages = []
-    for user_text, reply, timestamp in exchanges:
-        messages.append(HistoryMessage(role="user", content=user_text, timestamp=timestamp))
+    for user_text, reply, timestamp, *recalled in exchanges:
+        recall = [{"id": m.id, "line": m.content} for m in recalled[0]] if recalled else None
+        messages.append(HistoryMessage(role="user", content=user_text, timestamp=timestamp, recall=recall))
         messages.append(HistoryMessage(role="assistant", content=reply, timestamp=timestamp))
     return messages
+
+
+def recall_ops(*verdicts, operations=()):
+    return json.dumps({"operations": list(operations),
+                       "recall_use": [{"id": code, "use": use} for code, use in verdicts]})
 
 
 def fact(content, category="user_fact", timestamp="2026-11-01T10:00:00", **extra):
@@ -241,6 +250,115 @@ class TestLimitsAndStorage(MemoryTestCase):
         self.assertEqual([m.id for m in self.manager.memories], ["abc"])
         self.assertIsNone(self.manager.memories[0].source)
         self.assertEqual(self.manager.archived, [])
+
+
+class TestRecallUse(MemoryTestCase):
+    """The extractor marks each memory recalled during the session as used, ignored or contradicted."""
+
+    def setUp(self):
+        super().setUp()
+        self.cats = fact("The user hates cats.", "preference")
+        self.goldfish = fact("The user once had a goldfish named Bubbles.", archived_at="2026-11-02T02:00:00",
+                             archived_reason="over the user_fact limit")
+        self.manager.memories = [self.cats]
+        self.manager.archived = [self.goldfish]
+        self.conversation = history(
+            ("Can you watch the neighbour's cat this afternoon?",
+             "I'd rather take an ice bath than watch over one of those freaks.",
+             "2026-11-28T14:00:00", [self.cats, self.goldfish]),
+            ("Fine, fine.", "Good.", "2026-11-28T14:05:00"),
+        )
+
+    def sleep(self, response):
+        return self.run_sleep(response, "• Cat talk.", conversation=self.conversation)
+
+    def test_prompt_lists_recalled_memories_by_code(self):
+        llm = self.sleep(recall_ops())
+        prompt = llm.prompts[0]
+        self.assertIn("m1 [preference, ", prompt)
+        self.assertIn("r1 [user_fact, ", prompt)
+        self.assertIn("goldfish named Bubbles", prompt)
+        self.assertIn("User: Can you watch the neighbour's cat this afternoon?\n"
+                      "(Recalled for Kazka before replying: m1, r1)\nKazka: I'd rather", prompt)
+        self.assertNotIn("{recalled_memories}", prompt)
+
+    def test_used_memories_are_counted(self):
+        self.sleep(recall_ops(("m1", "used"), ("r1", "used")))
+        self.assertEqual((self.cats.access_count, self.cats.last_recalled), (1, "2026-11-28T14:00:00"))
+        self.assertEqual(self.goldfish.access_count, 1)
+        self.assertIn(self.goldfish, self.manager.archived)
+
+    def test_ignored_and_contradicted_change_nothing(self):
+        self.sleep(recall_ops(("m1", "ignored"), ("r1", "contradicted")))
+        self.assertEqual((self.cats.access_count, self.cats.last_recalled), (0, None))
+        self.assertEqual(self.goldfish.access_count, 0)
+
+    def test_bad_verdicts_are_skipped(self):
+        self.sleep(json.dumps({"operations": [], "recall_use": [
+            {"id": "r9", "use": "used"},          # unknown code
+            {"id": "m1", "use": "loved"},          # unknown use
+            {"id": "r1", "use": "used"},
+            {"id": "r1", "use": "used"},          # repeated
+            "not an object",
+            {"id": ["m1"], "use": "used"},        # unhashable
+        ]}))
+        self.assertEqual(self.cats.access_count, 0)
+        self.assertEqual(self.goldfish.access_count, 1)
+
+    def test_count_survives_an_update_in_the_same_sleep(self):
+        self.sleep(recall_ops(("m1", "used"), operations=[
+            {"op": "update", "id": "m1", "content": "The user hates cats, especially the neighbour's.",
+             "exchange": "e1"}]))
+        new = self.active("The user hates cats, especially the neighbour's.")
+        self.assertEqual((new.access_count, new.last_recalled), (1, "2026-11-28T14:00:00"))
+
+    def test_wrong_recalled_archived_memory_can_be_retired(self):
+        self.sleep(recall_ops(("r1", "contradicted"), operations=[
+            {"op": "retire", "id": "r1", "reason": "The user never had a goldfish."}]))
+        self.assertEqual(self.goldfish.archived_reason, "retired: The user never had a goldfish.")
+        self.assertEqual(sum(m is self.goldfish for m in self.manager.archived), 1)
+        self.assertNotIn(self.goldfish, self.manager.recallable_memories())
+
+    def test_wrong_recalled_archived_memory_can_be_updated(self):
+        self.sleep(recall_ops(("r1", "used"), operations=[
+            {"op": "update", "id": "r1", "content": "The user once had a goldfish named Bubbles 2.",
+             "exchange": "e1"}]))
+        new = self.active("The user once had a goldfish named Bubbles 2.")
+        self.assertEqual(self.goldfish.superseded_by, new.id)
+        self.assertEqual(new.access_count, 1)
+        self.assertNotIn(self.goldfish, self.manager.recallable_memories())
+
+    def test_recalled_summary_cannot_be_edited(self):
+        summary = fact("- Talked about cats", "conversation")
+        self.manager.memories.append(summary)
+        self.conversation[0].recall.append({"id": summary.id, "line": summary.content})
+        self.sleep(recall_ops(operations=[{"op": "retire", "id": "r2", "reason": "test"}]))
+        self.assertIn(summary, self.manager.memories)
+
+    def test_missing_recall_use_is_fine(self):
+        self.sleep(ops())
+        self.assertEqual(self.cats.access_count, 0)
+
+    def test_no_recall_no_section(self):
+        llm = self.run_sleep(ops(), "• Chat.")
+        self.assertIn("OTHER MEMORIES RECALLED THIS SESSION (code [category, when recorded]: content):\n(none)",
+                      llm.prompts[0])
+        self.assertNotIn("Recalled for", llm.prompts[0])
+
+    def test_recall_ids_are_saved_in_the_log(self):
+        with tempfile.TemporaryDirectory() as log_dir:
+            self.manager.log_dir = log_dir
+            path = self.manager.save_conversation_log(self.conversation)
+            with open(path, encoding='utf-8') as f:
+                entries = [json.loads(line) for line in f]
+        self.assertEqual(entries[0]["recalled"], [self.cats.id, self.goldfish.id])
+        self.assertNotIn("recalled", entries[1])
+
+    def test_last_recalled_round_trips(self):
+        self.sleep(recall_ops(("m1", "used")))
+        self.manager.load_memories()
+        loaded = next(m for m in self.manager.memories if m.content == "The user hates cats.")
+        self.assertEqual(loaded.last_recalled, "2026-11-28T14:00:00")
 
 
 if __name__ == '__main__':

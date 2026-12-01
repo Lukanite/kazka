@@ -284,6 +284,41 @@ class ConversationSearchConfig:
 
 
 @dataclass
+class RecallConfig:
+    """
+    Per-turn memory recall: before each user turn, the memories that best
+    match what the user just said are attached to their message as a short
+    [RECALL] note. Uses the embedding model from [conversation_search].
+    """
+    enabled: bool = False
+    max_items: int = 5          # Most memories in one note
+    max_tokens: int = 250       # Rough budget for the note (4 characters a token)
+    min_score: float = 0.35     # Drop candidates scoring below this
+    similarity_weight: float = 1.0
+    recency_weight: float = 0.15
+    recency_days: float = 30.0  # Recency is exp(-age / recency_days)
+    min_words: int = 2          # Skip recall on shorter turns ("hi", "thanks")
+    # Recall memories already in the system prompt's memory bank too. Off by
+    # default: they're in context anyway, so the note would only repeat them.
+    include_memory_bank: bool = False
+    # Where memory vectors are kept; empty means memory_index.npz in
+    # [conversation_search] index_dir
+    index_file: Optional[str] = None
+
+    def get_index_file(self, search_index_dir: str) -> str:
+        return self.index_file or os.path.join(search_index_dir, "memory_index.npz")
+
+
+@dataclass
+class SchedulerConfig:
+    """Self-wake timers."""
+    # Pending timers are saved here so they survive a restart. Set to
+    # null/None to keep timers in memory only.
+    timers_file: Optional[str] = "scheduled_wakes.json"
+    max_timers: int = 20
+
+
+@dataclass
 class WebConfig:
     """Web server plugin configuration."""
     enabled: bool = True
@@ -365,6 +400,8 @@ class Config:
         self.tools = ToolsConfig()
         self.vad = VADConfig()
         self.conversation_search = ConversationSearchConfig()
+        self.recall = RecallConfig()
+        self.scheduler = SchedulerConfig()
 
         self._load_from_file()
         self._load_env_overrides()  # Optional environment variable overrides
@@ -446,6 +483,10 @@ class Config:
                 self._update_dataclass(self.vad, data['vad'])
             if 'conversation_search' in data:
                 self._update_dataclass(self.conversation_search, data['conversation_search'])
+            if 'recall' in data:
+                self._update_dataclass(self.recall, data['recall'])
+            if 'scheduler' in data:
+                self._update_dataclass(self.scheduler, data['scheduler'])
 
             print("✅ Configuration loaded successfully")
 
@@ -616,6 +657,24 @@ class Config:
         lines.append(f'context_window = {v(cs.context_window)}')
         lines.append(f'min_score = {v(cs.min_score)}')
 
+        rc = self.recall
+        lines.append("\n[recall]")
+        lines.append(f'enabled = {v(rc.enabled)}')
+        lines.append(f'max_items = {v(rc.max_items)}')
+        lines.append(f'max_tokens = {v(rc.max_tokens)}')
+        lines.append(f'min_score = {v(rc.min_score)}')
+        lines.append(f'similarity_weight = {v(rc.similarity_weight)}')
+        lines.append(f'recency_weight = {v(rc.recency_weight)}')
+        lines.append(f'recency_days = {v(rc.recency_days)}')
+        lines.append(f'min_words = {v(rc.min_words)}')
+        lines.append(f'include_memory_bank = {v(rc.include_memory_bank)}')
+        lines.append(f'index_file = {v(rc.index_file)}')
+
+        sc = self.scheduler
+        lines.append("\n[scheduler]")
+        lines.append(f'timers_file = {v(sc.timers_file)}')
+        lines.append(f'max_timers = {v(sc.max_timers)}')
+
         return "\n".join(lines) + "\n"
 
     def _update_dataclass(self, obj: Any, data: Dict[str, Any]):
@@ -722,7 +781,9 @@ class Config:
             "sleep": asdict(self.sleep),
             "tools": asdict(self.tools),
             "vad": asdict(self.vad),
-            "conversation_search": asdict(self.conversation_search)
+            "conversation_search": asdict(self.conversation_search),
+            "recall": asdict(self.recall),
+            "scheduler": asdict(self.scheduler),
         }
 
     def print_current_config(self):

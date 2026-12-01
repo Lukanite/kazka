@@ -224,3 +224,26 @@ index_dir = "search_index"
 top_k = 3
 context_window = 1
 min_score = 0.15
+
+
+[recall]
+# Per-turn recall: before each user turn, memories that match what the user
+# just said are attached to their message as a short [RECALL] note. It also
+# reaches memories pushed out of the memory bank by the limits above. Uses
+# the embedding model from [conversation_search] (downloaded on first use);
+# search itself can stay disabled.
+enabled = false
+max_items = 5           # Most memories in one note
+max_tokens = 250        # Rough size budget for the note
+min_score = 0.35        # Higher shows fewer, surer memories
+similarity_weight = 1.0
+recency_weight = 0.15
+recency_days = 30       # How fast the recency bonus fades
+min_words = 2           # Skip recall on shorter turns
+include_memory_bank = false  # Also recall memories already in the memory bank
+# index_file = "search_index/memory_index.npz"   # Default: in index_dir above
+
+
+[scheduler]
+timers_file = "scheduled_wakes.json"   # Pending self-wakes survive restarts; "" keeps them in memory only
+max_timers = 20

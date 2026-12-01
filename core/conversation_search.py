@@ -6,10 +6,10 @@ Provides semantic search over conversation logs stored as .jsonl files.
 import json
 import os
 import numpy as np
-import onnxruntime as ort
-from tokenizers import Tokenizer
 from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass
+
+from core.embedder import get_embedder
 
 
 @dataclass
@@ -27,7 +27,7 @@ class ConversationSearchIndex:
     """
     Semantic search index over conversation logs.
 
-    Uses an ONNX sentence embedding model to embed conversation turns
+    Uses the shared ONNX sentence embedder (core/embedder.py) to embed conversation turns
     and stores vectors in a numpy archive for fast cosine similarity search.
 
     The index stores only vectors and metadata pointers (file, line, timestamp).
@@ -51,9 +51,8 @@ class ConversationSearchIndex:
         self.tokenizer_path = tokenizer_path
         self.log_dir = log_dir
 
-        # Lazily loaded on first use
-        self._session: Optional[ort.InferenceSession] = None
-        self._tokenizer: Optional[Tokenizer] = None
+        # Shared with per-turn recall; loaded lazily on first use
+        self._embedder = get_embedder(model_path, tokenizer_path)
 
         # Index data (loaded from disk or built fresh)
         self.vectors: Optional[np.ndarray] = None  # (N, 384) float32
@@ -62,55 +61,12 @@ class ConversationSearchIndex:
         self.timestamps: List[str] = []
 
     def _load_model(self):
-        """Lazily load the ONNX model and tokenizer, downloading if necessary."""
-        if self._session is not None:
-            return
-
-        # Download model if it doesn't exist
-        if not os.path.exists(self.model_path):
-            print(f"📥 Downloading conversation search model to {self.model_path}...")
-            # Ensure the directory exists
-            model_dir = os.path.dirname(self.model_path)
-            if model_dir and not os.path.exists(model_dir):
-                os.makedirs(model_dir, exist_ok=True)
-                print(f"📁 Created model directory: {model_dir}")
-
-            try:
-                import urllib.request
-                # Download from Hugging Face (all-MiniLM-L6-v2 ONNX)
-                # Using the correct ONNX model path from sentence-transformers
-                model_url = "https://huggingface.co/onnx-models/all-MiniLM-L6-v2-onnx/resolve/main/model.onnx"
-                urllib.request.urlretrieve(model_url, self.model_path)
-                print(f"✅ Conversation search model downloaded successfully")
-            except Exception as e:
-                raise RuntimeError(f"Failed to download conversation search model: {e}")
-
-        # Download tokenizer if it doesn't exist
-        if not os.path.exists(self.tokenizer_path):
-            print(f"📥 Downloading tokenizer to {self.tokenizer_path}...")
-            try:
-                import urllib.request
-                # Download from Hugging Face
-                tokenizer_url = "https://huggingface.co/onnx-models/all-MiniLM-L6-v2-onnx/resolve/main/tokenizer.json"
-                urllib.request.urlretrieve(tokenizer_url, self.tokenizer_path)
-                print(f"✅ Tokenizer downloaded successfully")
-            except Exception as e:
-                raise RuntimeError(f"Failed to download tokenizer: {e}")
-
-        try:
-            self._session = ort.InferenceSession(
-                self.model_path,
-                providers=['CPUExecutionProvider']
-            )
-            self._tokenizer = Tokenizer.from_file(self.tokenizer_path)
-            self._tokenizer.no_padding()
-            print(f"🔍 Loaded embedding model: {self.model_path}")
-        except Exception as e:
-            raise RuntimeError(f"Failed to load embedding model from {self.model_path}: {e}")
+        """Load the shared embedding model, downloading it if necessary."""
+        self._embedder.load()
 
     def _embed(self, texts: List[str]) -> np.ndarray:
         """
-        Embed a list of texts using the ONNX model.
+        Embed a list of texts with the shared embedder.
 
         Args:
             texts: List of strings to embed
@@ -118,25 +74,7 @@ class ConversationSearchIndex:
         Returns:
             numpy array of shape (len(texts), 384)
         """
-        self._load_model()
-
-        embeddings = []
-        for text in texts:
-            enc = self._tokenizer.encode(text)
-            ids = np.array([enc.ids], dtype=np.int64)
-            mask = np.array([enc.attention_mask], dtype=np.int64)
-            type_ids = np.array([[0] * len(enc.ids)], dtype=np.int64)
-
-            outputs = self._session.run(None, {
-                'input_ids': ids,
-                'attention_mask': mask,
-                'token_type_ids': type_ids
-            })
-
-            # sentence_embedding is already L2-normalized
-            embeddings.append(outputs[1][0])
-
-        return np.array(embeddings, dtype=np.float32)
+        return self._embedder.embed(texts)
 
     def _load_from_file(self, path: str) -> bool:
         """

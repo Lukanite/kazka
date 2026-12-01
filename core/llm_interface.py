@@ -171,6 +171,9 @@ class HistoryMessage:
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
     message_id: str = field(default_factory=new_message_id)  # Matches ContentChunk.message_id
     interrupted: bool = False                # Assistant text cut off by a cancellation
+    # Memories recalled for this user turn: [{"id": memory id, "line": shown text}].
+    # Sent after the user's words as a [RECALL] note (see core/recall.py).
+    recall: Optional[List[Dict]] = None
 
     def api_role(self) -> str:
         """
@@ -185,12 +188,26 @@ class HistoryMessage:
         Content as the model should see it: prefixed with a "[SOURCE]" tag
         when the message has an input source, or "[SYSTEM]" for system
         notifications (see the system prompt). Interrupted assistant text
-        ends with INTERRUPTED_MARKER. The stored content stays untagged, so
-        logs and UIs see the raw text.
+        ends with INTERRUPTED_MARKER, and recalled memories follow the
+        user's words as a [RECALL] note. The stored content stays untagged,
+        so logs and UIs see the raw text.
         """
         if self.role == "assistant" and self.interrupted and isinstance(self.content, str):
             return f"{self.content.rstrip()} {INTERRUPTED_MARKER}" if self.content.strip() \
                 else INTERRUPTED_MARKER
+        content = self._tagged_content()
+        if not self.recall:
+            return content
+        from core.recall import format_recall_note
+        note = format_recall_note(self.recall)
+        if isinstance(content, str):
+            return f"{content}\n\n{note}" if content else note
+        if isinstance(content, list):
+            return list(content) + [{"type": "text", "text": note}]
+        return content
+
+    def _tagged_content(self) -> Any:
+        """Content with its "[SOURCE]" or "[SYSTEM]" tag, if it has one."""
         tag_name = "SYSTEM" if self.role == "system" else self.source
         if not tag_name:
             return self.content

@@ -3,14 +3,23 @@ Update the long-term memory bank using this conversation. Add what is new, and c
 EXISTING MEMORIES (code [category, when recorded]: content):
 {existing_memories}
 
+OTHER MEMORIES RECALLED THIS SESSION (code [category, when recorded]: content):
+{recalled_memories}
+
 CONVERSATION (each exchange is numbered e1, e2, ...):
 {conversation_text}
 
 Return a list of operations. Each one is one of:
 - add: a new fact worth remembering. Fields: content, category, exchange.
-- update: an existing memory is about the right thing but is now wrong or incomplete (the user moved, changed jobs, gave more detail). Fields: id, content, exchange. The content is the whole corrected memory, not just the change.
-- merge: two or more existing memories say the same thing or belong together. Fields: ids, content, category.
-- retire: an existing memory is no longer true and nothing replaces it (a finished project, a cancelled plan), or the user asked {assistant_name} to forget it. Fields: id, reason.
+- update: an existing memory (an m code, or an r code that isn't a conversation summary) is about the right thing but is now wrong or incomplete (the user moved, changed jobs, gave more detail). Fields: id, content, exchange. The content is the whole corrected memory, not just the change.
+- merge: two or more existing memories (m codes, or r codes as for update) say the same thing or belong together. Fields: ids, content, category.
+- retire: an existing memory (an m or r code, as for update) is no longer true and nothing replaces it (a finished project, a cancelled plan), or the user asked {assistant_name} to forget it. Fields: id, reason.
+
+Some exchanges list memories that were recalled for {assistant_name} just before she replied, by code (m codes above, or r codes from the recalled list). For each recalled code, also return how her reply treated it:
+- used: the memory shaped the reply in any way, even when she never names it. She speaks in character, so a reply can lean on a memory through sarcasm, mood, an indirect remark or a refusal. If "the user is vegetarian" was recalled and she says "Not the steakhouse, obviously. Try the Thai place.", that is used.
+- ignored: the reply would have been the same without it.
+- contradicted: the conversation shows the memory is wrong or out of date, whether the user corrected it or her reply said the opposite. This wins over used: if she relied on it and the user then corrected her, it is contradicted. Also update or retire the memory by its code, unless it is a conversation summary.
+Return these as "recall_use": [{"id": code, "use": "used" | "ignored" | "contradicted"}]. Give one entry per recalled code for the whole session, even if it was recalled in several exchanges; if her use differed between them, give the strongest (contradicted, then used, then ignored). Leave it empty when nothing was recalled. Entries with the category "conversation" are summaries of past conversations: mark how they were used, but never update, merge or retire them.
 
 Rules:
 - Only touch an existing memory when the conversation gives a reason to. Return no operation for memories that are still fine.
@@ -25,7 +34,7 @@ Assistant information: things learned about herself, preferences, experiences, s
 
 Valid "category" options: user_fact, preference, event, project, self_fact
 
-Your response must be ONLY a valid JSON object. Do not include any additional text or explanation. If nothing should change, return {"operations": []}.
+Your response must be ONLY a valid JSON object. Do not include any additional text or explanation. If nothing should change, return {"operations": [], "recall_use": []}.
 
 Example response format:
 {"operations": [
@@ -33,4 +42,8 @@ Example response format:
   {"op": "update", "id": "m4", "content": "The user works as a nurse at <hospital>.", "exchange": "e7"},
   {"op": "merge", "ids": ["m2", "m9"], "content": "The user prefers short answers in the morning.", "category": "preference"},
   {"op": "retire", "id": "m5", "reason": "The user finished the kitchen renovation."}
+],
+ "recall_use": [
+  {"id": "r1", "use": "used"},
+  {"id": "m4", "use": "ignored"}
 ]}
