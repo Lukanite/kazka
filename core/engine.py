@@ -40,7 +40,7 @@ from core.turn import (
     TurnEdit, TurnRecord, PendingEdits, EDIT_DEFERRED, choose_cut,
 )
 from core.tool_manager import ToolManager
-from core.memory_manager import MemoryManager
+from core.memory_manager import create_memory_manager
 from core.recall import shown_recall_ids
 from core.config import config
 
@@ -95,7 +95,8 @@ class AssistantEngine:
         self.tool_manager = ToolManager() if self.config.tools.enable_tools else None
 
         # Memory manager for persistent conversation context
-        self.memory_manager = MemoryManager(self.config.memory.file_path)
+        # ([memory] backend: the JSON file, or the SQLite store)
+        self.memory_manager = create_memory_manager(self.config.memory)
 
         # Per-turn recall ([recall] enabled); set up in _initialize_recall
         self.recall_service = None
@@ -1188,8 +1189,13 @@ class AssistantEngine:
             search = self.config.conversation_search
             embedder = get_embedder(search.model_path, search.tokenizer_path)
             embedder.load()
+            # With the SQLite store, vectors live in the database
+            store_index = getattr(self.memory_manager, 'vector_index', None)
             self.recall_service = RecallService(
-                embedder, self.config.recall.get_index_file(search.index_dir), self.config.recall)
+                embedder, self.config.recall.get_index_file(search.index_dir), self.config.recall,
+                index=store_index(embedder.model_name) if store_index else None)
+            if hasattr(self.memory_manager, 'embedder'):
+                self.memory_manager.embedder = embedder
             print("   💭 Per-turn recall enabled")
         except Exception as e:
             print(f"   ⚠️  Recall not available: {e}")
@@ -1200,8 +1206,12 @@ class AssistantEngine:
         if self.recall_service is None:
             return
         try:
+            extra = {}
+            if hasattr(self.memory_manager, 'recall_graph'):
+                # Entities, salience and time spans, from the SQLite store
+                extra['graph'] = self.memory_manager.recall_graph()
             self.recall_service.refresh(self.memory_manager.recallable_memories(),
-                                        self._memory_bank_ids)
+                                        self._memory_bank_ids, **extra)
             print(f"   💭 {self.recall_service.size} memories recallable")
         except Exception as e:
             print(f"   ⚠️  Recall index refresh failed: {e}")
@@ -1227,6 +1237,12 @@ class AssistantEngine:
 
             for name, value in plugin_resources.items():
                 loader.add_resource(name, value)
+            # The recall tool needs the SQLite store ([memory] backend = "sqlite")
+            if getattr(self.memory_manager, 'store', None) is not None:
+                from tools.memory_recall import MemoryToolResource
+                loader.add_resource("memory_store", MemoryToolResource(
+                    self.memory_manager, plugin_resources.get("conversation_index"),
+                    lambda: getattr(self.recall_service, 'embedder', None)))
 
             loader.discover().load_all()
             print(f"✅ {len(self.tool_manager)} tools initialized")

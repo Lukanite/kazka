@@ -119,6 +119,44 @@ python -m utils.recall_eval --sweep
 
 It reports how often the answer is in front of Kazka with today's memory bank alone and with recall added, how many recalled items were relevant, how often turns that need nothing stay silent, and the embedding time per turn.
 
+### Memory Store (SQLite)
+
+Kazka can keep its memories in a SQLite database instead of the JSON file. It's off by default:
+
+```toml
+[memory]
+backend = "sqlite"
+db_path = "kazka_memory.db"
+```
+
+With the store on:
+
+- **Episodes instead of summaries**: each sleep splits the session into scenes, each with a title, a short summary, how it felt, how important it was, and the log file and exchanges it covers
+- **People, places and things**: each episode names who and what it's about. They become entities with their other names ("Marta", "my sister"), so recall can tell that "my sister" means Marta
+- **Facts know where they came from**: each new fact records the episode and exchange it came from, and when it became true; an updated fact records when it stopped being true
+- **Fading instead of limits**: nothing is archived for being over a category limit. Every fact and episode has a strength that fades with time and is restored each time a recalled memory is used. A faded memory drops out of per-turn recall but stays in the store. The memory bank in the system prompt keeps its per-category sizes, filled by strength
+- **The sleep update scales**: it's shown the facts related to the session (at most `reconcile_max_facts`), not every fact
+- **Recall uses more than words**: a memory about someone the user just named, from the time they mentioned ("last week", "in March"), or about someone from the turn before scores higher
+- **The `recall_memories` tool**: Kazka can search facts and episodes itself, faded ones included, narrowed to who or what they're about and when. With conversation search on, it also returns the best matching exchanges from the logs
+
+The first start with an empty database imports `assistant_memories.json`. Active memories become facts, memories set aside only for being over a limit come back as facts, replaced and retired ones stay archived, and conversation summaries become episodes. The JSON file is left as it was. To see what an import would bring in before switching, and to read the store as JSON:
+
+```bash
+python -m utils.import_memory --dry-run      # Report only; changes nothing
+python -m utils.export_memory                # Writes kazka_memory_export.json
+python -m utils.export_memory --stats        # Counts only
+```
+
+Each sleep also writes this export to `memory_backup_dir` before it changes anything, and a sleep's changes are saved together, so a failure leaves the store as it was.
+
+Fading settings in `[memory]`:
+
+- **`stability_days`** and **`important_stability_days`**: Roughly how many days a new memory, or one rated 4 or 5 of 5 for importance, takes to lose two-thirds of its strength
+- **`stability_growth`**: Multiplies a memory's stability each time a recalled memory is used
+- **`fade_threshold`**: Below this strength a memory fades. Pinned facts never fade
+
+The `[recall]` weights `entity_weight`, `time_weight`, `activation_weight` and `salience_weight` set how much each of those adds to a memory's score; they only apply with the store.
+
 ### Self-wake Timers
 
 Timers Kazka schedules for herself are saved to `scheduled_wakes.json` (`[scheduler] timers_file`) with their reasons, so they survive a restart. A timer that came due while Kazka was off fires shortly after startup, and Kazka is told when it was due.
@@ -181,6 +219,9 @@ A custom `Kazka.onnx` wake word model is included. You can train your own using 
 │   ├── llm_interface.py     # LLM communication (OpenAI-compatible)
 │   ├── anthropic_llm_interface.py  # LLM communication (Anthropic)
 │   ├── memory_manager.py    # Persistent memory system
+│   ├── memory_store.py      # SQLite memory store
+│   ├── sqlite_memory.py     # Memory manager on the store: episodes, entities, fading
+│   ├── time_cues.py         # "last week", "in March" as time windows
 │   ├── recall.py            # Per-turn memory recall
 │   ├── embedder.py          # Shared sentence embedder
 │   └── tool_manager.py      # Tool registry + execution

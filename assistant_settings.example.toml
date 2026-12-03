@@ -177,6 +177,18 @@ resume_history_count = 3
 enable_thinking_mode = false   # Let the LLM think before answering memory tasks
 max_task_tokens = 2048         # Limit for each task's answer
 thinking_budget = 8192         # Thinking allowed on top of the answer when thinking is on
+# Where memories live: "json" (file_path above) or "sqlite" (db_path: episodes,
+# entities, and fading instead of the limits above). The first start with
+# "sqlite" imports file_path.
+backend = "json"
+db_path = "kazka_memory.db"
+reconcile_max_facts = 40       # Most facts the sleep update is shown ("sqlite")
+# Fading ("sqlite"): strength = salience x exp(-days since last used / stability)
+fade_threshold = 0.02
+stability_days = 30.0
+important_stability_days = 180.0
+stability_growth = 1.75        # Stability grows by this on each used recall
+max_stability_days = 3650.0
 
 
 [console]
@@ -241,6 +253,14 @@ recency_weight = 0.15
 recency_days = 30       # How fast the recency bonus fades
 min_words = 2           # Skip recall on shorter turns
 include_memory_bank = false  # Also recall memories already in the memory bank
+# With [memory] backend = "sqlite" only: extra score for a memory about someone
+# just named, from the time the user mentioned, about someone from the last few
+# turns, and for important memories
+entity_weight = 0.20
+time_weight = 0.10
+activation_weight = 0.10
+salience_weight = 0.10
+activation_decay = 0.5
 # index_file = "search_index/memory_index.npz"   # Default: in index_dir above
 
 
