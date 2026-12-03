@@ -220,7 +220,7 @@ class TestRecallService(unittest.TestCase):
 
     def test_max_items(self):
         many = [memory(f"The user collects cats number {n}.") for n in range(8)]
-        s = self.service(many, max_items=3)
+        s = self.service(many, max_items=3, min_score=0.0)
         self.assertEqual(len(s.recall("tell me about the cats", now=NOW)), 3)
 
     def test_token_budget(self):

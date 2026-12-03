@@ -100,7 +100,7 @@ With recall on, Kazka gets a short `[RECALL]` note on each user turn: the few st
 enabled = false
 max_items = 5
 max_tokens = 250
-min_score = 0.35
+min_score = 0.40
 recency_weight = 0.15
 ```
 

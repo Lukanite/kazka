@@ -293,7 +293,7 @@ class RecallConfig:
     enabled: bool = False
     max_items: int = 5          # Most memories in one note
     max_tokens: int = 250       # Rough budget for the note (4 characters a token)
-    min_score: float = 0.35     # Drop candidates scoring below this
+    min_score: float = 0.40     # Drop candidates scoring below this
     similarity_weight: float = 1.0
     recency_weight: float = 0.15
     recency_days: float = 30.0  # Recency is exp(-age / recency_days)
