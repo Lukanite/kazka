@@ -1,0 +1,925 @@
+{
+ "description": "Made-up memory bank and turns with known answers for offline recall evaluation (no LLM). Each question lists the memory keys any one of which answers it.",
+ "now": "2026-12-01T12:00:00",
+ "memories": [
+  {
+   "key": "sister",
+   "category": "user_fact",
+   "timestamp": "2026-03-04T19:00:00",
+   "content": "The user's sister is named Marta and lives in Lisbon."
+  },
+  {
+   "key": "job_old",
+   "category": "user_fact",
+   "timestamp": "2026-03-10T19:00:00",
+   "content": "The user works as a backend developer at a logistics company."
+  },
+  {
+   "key": "dog",
+   "category": "user_fact",
+   "timestamp": "2026-03-18T19:00:00",
+   "content": "The user has a scruffy terrier called Biscuit."
+  },
+  {
+   "key": "allergy",
+   "category": "user_fact",
+   "timestamp": "2026-03-29T19:00:00",
+   "content": "The user is allergic to peanuts."
+  },
+  {
+   "key": "birthday",
+   "category": "user_fact",
+   "timestamp": "2026-04-06T19:00:00",
+   "content": "The user's birthday is on the 14th of August."
+  },
+  {
+   "key": "hometown",
+   "category": "user_fact",
+   "timestamp": "2026-04-15T19:00:00",
+   "content": "The user grew up in a small coastal town in Cornwall."
+  },
+  {
+   "key": "partner",
+   "category": "user_fact",
+   "timestamp": "2026-04-27T19:00:00",
+   "content": "The user's partner is called Dev and works as a nurse."
+  },
+  {
+   "key": "car",
+   "category": "user_fact",
+   "timestamp": "2026-05-09T19:00:00",
+   "content": "The user drives an old green Volvo estate."
+  },
+  {
+   "key": "languages",
+   "category": "user_fact",
+   "timestamp": "2026-05-21T19:00:00",
+   "content": "The user speaks Portuguese with their mother's side of the family."
+  },
+  {
+   "key": "mum",
+   "category": "user_fact",
+   "timestamp": "2026-06-02T19:00:00",
+   "content": "The user's mum, Rosa, recently retired from teaching."
+  },
+  {
+   "key": "knee",
+   "category": "user_fact",
+   "timestamp": "2026-06-20T19:00:00",
+   "content": "The user hurt their left knee playing five-a-side football."
+  },
+  {
+   "key": "flat",
+   "category": "user_fact",
+   "timestamp": "2026-07-03T19:00:00",
+   "content": "The user lives in a second-floor flat with a small balcony."
+  },
+  {
+   "key": "nephew",
+   "category": "user_fact",
+   "timestamp": "2026-07-19T19:00:00",
+   "content": "The user's nephew Tomas is six and obsessed with dinosaurs."
+  },
+  {
+   "key": "commute",
+   "category": "user_fact",
+   "timestamp": "2026-08-05T19:00:00",
+   "content": "The user cycles to work most days."
+  },
+  {
+   "key": "degree",
+   "category": "user_fact",
+   "timestamp": "2026-08-22T19:00:00",
+   "content": "The user studied physics at university before switching to software."
+  },
+  {
+   "key": "glasses",
+   "category": "user_fact",
+   "timestamp": "2026-09-10T19:00:00",
+   "content": "The user is short-sighted and wears glasses for driving."
+  },
+  {
+   "key": "bestfriend",
+   "category": "user_fact",
+   "timestamp": "2026-09-28T19:00:00",
+   "content": "The user's best friend Priya lives in Manchester."
+  },
+  {
+   "key": "night_owl",
+   "category": "user_fact",
+   "timestamp": "2026-10-14T19:00:00",
+   "content": "The user usually goes to bed after midnight."
+  },
+  {
+   "key": "neighbour",
+   "category": "user_fact",
+   "timestamp": "2026-11-02T19:00:00",
+   "content": "The user's downstairs neighbour, Mr Okafor, keeps a ginger cat."
+  },
+  {
+   "key": "piano",
+   "category": "user_fact",
+   "timestamp": "2026-11-20T19:00:00",
+   "content": "The user played the piano as a child and wants to pick it up again."
+  },
+  {
+   "key": "coffee",
+   "category": "preference",
+   "timestamp": "2026-03-07T19:00:00",
+   "content": "The user takes their coffee black with no sugar."
+  },
+  {
+   "key": "cats",
+   "category": "preference",
+   "timestamp": "2026-03-22T19:00:00",
+   "content": "The user dislikes cats."
+  },
+  {
+   "key": "music",
+   "category": "preference",
+   "timestamp": "2026-04-11T19:00:00",
+   "content": "The user loves old jazz records, especially Thelonious Monk."
+  },
+  {
+   "key": "spicy",
+   "category": "preference",
+   "timestamp": "2026-04-30T19:00:00",
+   "content": "The user loves very spicy food."
+  },
+  {
+   "key": "short_answers",
+   "category": "preference",
+   "timestamp": "2026-05-14T19:00:00",
+   "content": "The user prefers short answers in the morning."
+  },
+  {
+   "key": "horror",
+   "category": "preference",
+   "timestamp": "2026-06-08T19:00:00",
+   "content": "The user can't stand horror films."
+  },
+  {
+   "key": "tea_evening",
+   "category": "preference",
+   "timestamp": "2026-06-25T19:00:00",
+   "content": "The user drinks mint tea in the evening to wind down."
+  },
+  {
+   "key": "rain",
+   "category": "preference",
+   "timestamp": "2026-07-12T19:00:00",
+   "content": "The user finds rainy days cosy rather than gloomy."
+  },
+  {
+   "key": "podcasts",
+   "category": "preference",
+   "timestamp": "2026-07-30T19:00:00",
+   "content": "The user listens to history podcasts while cycling."
+  },
+  {
+   "key": "crosswords",
+   "category": "preference",
+   "timestamp": "2026-08-17T19:00:00",
+   "content": "The user does the cryptic crossword on Sundays."
+  },
+  {
+   "key": "no_cilantro",
+   "category": "preference",
+   "timestamp": "2026-09-04T19:00:00",
+   "content": "The user thinks coriander tastes like soap."
+  },
+  {
+   "key": "winter",
+   "category": "preference",
+   "timestamp": "2026-09-22T19:00:00",
+   "content": "The user prefers winter to summer."
+  },
+  {
+   "key": "board_games",
+   "category": "preference",
+   "timestamp": "2026-10-08T19:00:00",
+   "content": "The user enjoys cooperative board games like Pandemic."
+  },
+  {
+   "key": "alarm",
+   "category": "preference",
+   "timestamp": "2026-10-25T19:00:00",
+   "content": "The user wants gentle reminders rather than loud alarms."
+  },
+  {
+   "key": "sci_fi",
+   "category": "preference",
+   "timestamp": "2026-11-09T19:00:00",
+   "content": "The user is a big fan of Ursula K. Le Guin's novels."
+  },
+  {
+   "key": "pizza",
+   "category": "preference",
+   "timestamp": "2026-11-26T19:00:00",
+   "content": "The user's favourite pizza is anchovy and capers."
+  },
+  {
+   "key": "marathon",
+   "category": "event",
+   "timestamp": "2026-03-15T19:00:00",
+   "content": "The user ran a half marathon in Bristol in March 2026."
+  },
+  {
+   "key": "wedding",
+   "category": "event",
+   "timestamp": "2026-04-04T19:00:00",
+   "content": "The user went to their cousin's wedding in Porto in April 2026."
+  },
+  {
+   "key": "promotion",
+   "category": "event",
+   "timestamp": "2026-05-02T19:00:00",
+   "content": "The user was promoted to senior developer in May 2026."
+  },
+  {
+   "key": "flood",
+   "category": "event",
+   "timestamp": "2026-05-27T19:00:00",
+   "content": "The user's kitchen flooded from a burst pipe in late May 2026."
+  },
+  {
+   "key": "concert",
+   "category": "event",
+   "timestamp": "2026-06-14T19:00:00",
+   "content": "The user saw a jazz quartet play at the Barbican in June 2026."
+  },
+  {
+   "key": "camping",
+   "category": "event",
+   "timestamp": "2026-07-08T19:00:00",
+   "content": "The user went camping in the Lake District and it rained all weekend."
+  },
+  {
+   "key": "vet",
+   "category": "event",
+   "timestamp": "2026-07-25T19:00:00",
+   "content": "Biscuit had a tooth removed at the vet in July 2026."
+  },
+  {
+   "key": "interview",
+   "category": "event",
+   "timestamp": "2026-08-12T19:00:00",
+   "content": "The user had a job interview at a climate tech startup in August 2026."
+  },
+  {
+   "key": "new_job",
+   "category": "event",
+   "timestamp": "2026-09-01T19:00:00",
+   "content": "The user started a new job at a climate tech startup in September 2026."
+  },
+  {
+   "key": "bike_stolen",
+   "category": "event",
+   "timestamp": "2026-09-16T19:00:00",
+   "content": "The user's bike was stolen outside the station in September 2026."
+  },
+  {
+   "key": "mum_visit",
+   "category": "event",
+   "timestamp": "2026-10-03T19:00:00",
+   "content": "The user's mum Rosa came to stay for a week in October 2026."
+  },
+  {
+   "key": "power_cut",
+   "category": "event",
+   "timestamp": "2026-10-19T19:00:00",
+   "content": "There was a power cut in the user's street during a storm in October 2026."
+  },
+  {
+   "key": "quiz",
+   "category": "event",
+   "timestamp": "2026-10-30T19:00:00",
+   "content": "The user's team won the pub quiz on Halloween weekend."
+  },
+  {
+   "key": "dentist",
+   "category": "event",
+   "timestamp": "2026-11-12T19:00:00",
+   "content": "The user had a filling at the dentist on 12 November 2026."
+  },
+  {
+   "key": "parcel",
+   "category": "event",
+   "timestamp": "2026-11-22T19:00:00",
+   "content": "A parcel for the user went missing and the courier blamed the weather."
+  },
+  {
+   "key": "snow",
+   "category": "event",
+   "timestamp": "2026-11-29T19:00:00",
+   "content": "It snowed in the user's town for the first time this winter on 29 November 2026."
+  },
+  {
+   "key": "garden",
+   "category": "project",
+   "timestamp": "2026-03-12T19:00:00",
+   "content": "The user is planning a vegetable patch with tomatoes and runner beans."
+  },
+  {
+   "key": "app",
+   "category": "project",
+   "timestamp": "2026-03-31T19:00:00",
+   "content": "The user is building a habit-tracking app in Flutter as a side project."
+  },
+  {
+   "key": "spanish",
+   "category": "project",
+   "timestamp": "2026-04-20T19:00:00",
+   "content": "The user is learning Spanish with a daily app streak."
+  },
+  {
+   "key": "shelves",
+   "category": "project",
+   "timestamp": "2026-05-18T19:00:00",
+   "content": "The user is building oak bookshelves for the living room."
+  },
+  {
+   "key": "bread",
+   "category": "project",
+   "timestamp": "2026-06-11T19:00:00",
+   "content": "The user keeps a sourdough starter called Gerald and bakes on weekends."
+  },
+  {
+   "key": "novel",
+   "category": "project",
+   "timestamp": "2026-07-01T19:00:00",
+   "content": "The user is writing a mystery novel set on a fishing boat."
+  },
+  {
+   "key": "fitness",
+   "category": "project",
+   "timestamp": "2026-07-22T19:00:00",
+   "content": "The user is training for a 10k race in the spring."
+  },
+  {
+   "key": "bike_restore",
+   "category": "project",
+   "timestamp": "2026-08-29T19:00:00",
+   "content": "The user is restoring a vintage road bike from the 1980s."
+  },
+  {
+   "key": "budget",
+   "category": "project",
+   "timestamp": "2026-09-19T19:00:00",
+   "content": "The user is saving for a deposit on a house."
+  },
+  {
+   "key": "photos",
+   "category": "project",
+   "timestamp": "2026-10-06T19:00:00",
+   "content": "The user is scanning old family photos for their mum."
+  },
+  {
+   "key": "kazka_hw",
+   "category": "project",
+   "timestamp": "2026-10-22T19:00:00",
+   "content": "The user is building Kazka a new speaker enclosure out of walnut."
+  },
+  {
+   "key": "christmas",
+   "category": "project",
+   "timestamp": "2026-11-05T19:00:00",
+   "content": "The user is organising a Secret Santa for their friends."
+  },
+  {
+   "key": "quilt",
+   "category": "project",
+   "timestamp": "2026-11-15T19:00:00",
+   "content": "The user is learning to sew and making a patchwork quilt."
+  },
+  {
+   "key": "move_plan",
+   "category": "project",
+   "timestamp": "2026-11-28T19:00:00",
+   "content": "The user is planning to repaint the bedroom dark green in December."
+  },
+  {
+   "key": "k_foxes",
+   "category": "self_fact",
+   "timestamp": "2026-03-09T19:00:00",
+   "content": "Kazka has decided foxes are the superior animal."
+  },
+  {
+   "key": "k_puns",
+   "category": "self_fact",
+   "timestamp": "2026-03-26T19:00:00",
+   "content": "Kazka secretly enjoys terrible puns but pretends not to."
+  },
+  {
+   "key": "k_thunder",
+   "category": "self_fact",
+   "timestamp": "2026-04-23T19:00:00",
+   "content": "Kazka finds thunderstorms thrilling."
+  },
+  {
+   "key": "k_jazz",
+   "category": "self_fact",
+   "timestamp": "2026-05-24T19:00:00",
+   "content": "Kazka thinks bebop sounds like a staircase falling over, in a good way."
+  },
+  {
+   "key": "k_name",
+   "category": "self_fact",
+   "timestamp": "2026-06-17T19:00:00",
+   "content": "Kazka likes that her name means a fairy tale in Ukrainian."
+  },
+  {
+   "key": "k_chess",
+   "category": "self_fact",
+   "timestamp": "2026-07-15T19:00:00",
+   "content": "Kazka beat the user at chess once and never lets them forget it."
+  },
+  {
+   "key": "k_moon",
+   "category": "self_fact",
+   "timestamp": "2026-08-09T19:00:00",
+   "content": "Kazka is fascinated by the moon's craters and likes to name them."
+  },
+  {
+   "key": "k_tea",
+   "category": "self_fact",
+   "timestamp": "2026-09-07T19:00:00",
+   "content": "Kazka considers mint tea the only acceptable tea."
+  },
+  {
+   "key": "k_winter",
+   "category": "self_fact",
+   "timestamp": "2026-09-30T19:00:00",
+   "content": "Kazka has a soft spot for snowy evenings."
+  },
+  {
+   "key": "k_riddles",
+   "category": "self_fact",
+   "timestamp": "2026-10-12T19:00:00",
+   "content": "Kazka likes to answer questions with riddles when bored."
+  },
+  {
+   "key": "k_owls",
+   "category": "self_fact",
+   "timestamp": "2026-10-27T19:00:00",
+   "content": "Kazka has started a feud with an owl that hoots outside at night."
+  },
+  {
+   "key": "k_poetry",
+   "category": "self_fact",
+   "timestamp": "2026-11-07T19:00:00",
+   "content": "Kazka wrote a short poem about the user's sourdough starter."
+  },
+  {
+   "key": "k_grudge",
+   "category": "self_fact",
+   "timestamp": "2026-11-18T19:00:00",
+   "content": "Kazka is still annoyed that the user called her 'a fancy toaster'."
+  },
+  {
+   "key": "k_stars",
+   "category": "self_fact",
+   "timestamp": "2026-11-27T19:00:00",
+   "content": "Kazka wants to learn the names of all the winter constellations."
+  },
+  {
+   "key": "c_garden",
+   "category": "conversation",
+   "timestamp": "2026-03-12T19:00:00",
+   "content": "- Talked about which vegetables grow well on a north-facing plot\n- Decided on tomatoes and runner beans"
+  },
+  {
+   "key": "c_marathon",
+   "category": "conversation",
+   "timestamp": "2026-03-16T19:00:00",
+   "content": "- The user described the half marathon and their sore calves\n- Kazka suggested an ice bath and was ignored"
+  },
+  {
+   "key": "c_wedding",
+   "category": "conversation",
+   "timestamp": "2026-04-05T19:00:00",
+   "content": "- The user told stories from the wedding in Porto\n- Talked about Portuguese custard tarts"
+  },
+  {
+   "key": "c_flood",
+   "category": "conversation",
+   "timestamp": "2026-05-28T19:00:00",
+   "content": "- The user was stressed about the kitchen flood\n- Talked through the insurance claim"
+  },
+  {
+   "key": "c_camping",
+   "category": "conversation",
+   "timestamp": "2026-07-09T19:00:00",
+   "content": "- The user complained about the wet camping trip\n- Kazka joked about tents being glorified umbrellas"
+  },
+  {
+   "key": "c_interview",
+   "category": "conversation",
+   "timestamp": "2026-08-11T19:00:00",
+   "content": "- Practised answers for the startup interview\n- The user was nervous about the system design round"
+  },
+  {
+   "key": "c_bike",
+   "category": "conversation",
+   "timestamp": "2026-09-16T19:00:00",
+   "content": "- The user was upset their bike was stolen\n- Talked about better locks and reporting it to the police"
+  },
+  {
+   "key": "c_mum",
+   "category": "conversation",
+   "timestamp": "2026-10-09T19:00:00",
+   "content": "- Recapped the week with Rosa visiting\n- Rosa taught the user her bacalhau recipe"
+  },
+  {
+   "key": "c_storm",
+   "category": "conversation",
+   "timestamp": "2026-10-19T19:00:00",
+   "content": "- Talked by candlelight during the power cut\n- Kazka told a ghost story the user hated"
+  },
+  {
+   "key": "c_dentist",
+   "category": "conversation",
+   "timestamp": "2026-11-12T19:00:00",
+   "content": "- The user was grumpy after the dentist\n- Kazka recommended soup"
+  },
+  {
+   "key": "c_santa",
+   "category": "conversation",
+   "timestamp": "2026-11-05T19:00:00",
+   "content": "- Planned the Secret Santa budget and rules\n- Agreed on a twenty-pound limit"
+  },
+  {
+   "key": "c_snow",
+   "category": "conversation",
+   "timestamp": "2026-11-29T19:00:00",
+   "content": "- Watched the first snow together\n- Kazka named the snowman Professor Frost"
+  }
+ ],
+ "questions": [
+  {
+   "turn": "Marta's coming to visit next month, any ideas what we could do?",
+   "expect": [
+    "sister"
+   ]
+  },
+  {
+   "turn": "Remind me what I do for work again?",
+   "expect": [
+    "new_job",
+    "job_old"
+   ]
+  },
+  {
+   "turn": "Should I bring the terrier to the park in this weather?",
+   "expect": [
+    "dog"
+   ]
+  },
+  {
+   "turn": "Is satay sauce safe for me to eat?",
+   "expect": [
+    "allergy"
+   ]
+  },
+  {
+   "turn": "Any thoughts on what I should do for my birthday this summer?",
+   "expect": [
+    "birthday"
+   ]
+  },
+  {
+   "turn": "I miss the seaside where I grew up.",
+   "expect": [
+    "hometown"
+   ]
+  },
+  {
+   "turn": "Dev's working nights again this week.",
+   "expect": [
+    "partner"
+   ]
+  },
+  {
+   "turn": "The car made a weird noise this morning.",
+   "expect": [
+    "car"
+   ]
+  },
+  {
+   "turn": "My knee is acting up again after football.",
+   "expect": [
+    "knee"
+   ]
+  },
+  {
+   "turn": "What should I get Tomas for Christmas?",
+   "expect": [
+    "nephew",
+    "christmas"
+   ]
+  },
+  {
+   "turn": "I'm thinking of taking up an instrument again.",
+   "expect": [
+    "piano"
+   ]
+  },
+  {
+   "turn": "Can you look after Mr Okafor's cat while he's away?",
+   "expect": [
+    "neighbour",
+    "cats"
+   ]
+  },
+  {
+   "turn": "How do I take my coffee, do you remember?",
+   "expect": [
+    "coffee"
+   ]
+  },
+  {
+   "turn": "Recommend me a record to put on tonight.",
+   "expect": [
+    "music",
+    "k_jazz"
+   ]
+  },
+  {
+   "turn": "Want to watch a scary movie tonight?",
+   "expect": [
+    "horror"
+   ]
+  },
+  {
+   "turn": "Ugh, it's raining again.",
+   "expect": [
+    "rain"
+   ]
+  },
+  {
+   "turn": "What should I listen to on my ride tomorrow?",
+   "expect": [
+    "podcasts",
+    "commute"
+   ]
+  },
+  {
+   "turn": "This curry recipe calls for fresh coriander.",
+   "expect": [
+    "no_cilantro"
+   ]
+  },
+  {
+   "turn": "Can you suggest a game for when Priya visits?",
+   "expect": [
+    "board_games",
+    "bestfriend"
+   ]
+  },
+  {
+   "turn": "Recommend me a good book to read.",
+   "expect": [
+    "sci_fi"
+   ]
+  },
+  {
+   "turn": "Let's order pizza tonight.",
+   "expect": [
+    "pizza"
+   ]
+  },
+  {
+   "turn": "Do you remember that race I ran in Bristol?",
+   "expect": [
+    "marathon",
+    "c_marathon"
+   ]
+  },
+  {
+   "turn": "What was that city where my cousin got married?",
+   "expect": [
+    "wedding",
+    "c_wedding"
+   ]
+  },
+  {
+   "turn": "When did I get promoted?",
+   "expect": [
+    "promotion"
+   ]
+  },
+  {
+   "turn": "The kitchen pipes are making noises again, I'm worried.",
+   "expect": [
+    "flood",
+    "c_flood"
+   ]
+  },
+  {
+   "turn": "We should go camping again next summer.",
+   "expect": [
+    "camping",
+    "c_camping"
+   ]
+  },
+  {
+   "turn": "How is Biscuit's mouth doing after that vet visit?",
+   "expect": [
+    "vet",
+    "dog"
+   ]
+  },
+  {
+   "turn": "I've got another interview coming up.",
+   "expect": [
+    "interview",
+    "c_interview"
+   ]
+  },
+  {
+   "turn": "I need a new bike lock.",
+   "expect": [
+    "bike_stolen",
+    "c_bike"
+   ]
+  },
+  {
+   "turn": "My mum might come and stay again.",
+   "expect": [
+    "mum_visit",
+    "c_mum",
+    "mum"
+   ]
+  },
+  {
+   "turn": "We won the quiz again!",
+   "expect": [
+    "quiz"
+   ]
+  },
+  {
+   "turn": "My tooth still hurts a bit.",
+   "expect": [
+    "dentist",
+    "c_dentist"
+   ]
+  },
+  {
+   "turn": "Still no sign of that missing package.",
+   "expect": [
+    "parcel"
+   ]
+  },
+  {
+   "turn": "When should I plant the tomatoes?",
+   "expect": [
+    "garden",
+    "c_garden"
+   ]
+  },
+  {
+   "turn": "I found a bug in my Flutter app.",
+   "expect": [
+    "app"
+   ]
+  },
+  {
+   "turn": "Hola, ¿cómo estás?",
+   "expect": [
+    "spanish"
+   ]
+  },
+  {
+   "turn": "The bookshelves are nearly done.",
+   "expect": [
+    "shelves"
+   ]
+  },
+  {
+   "turn": "Gerald is looking a bit flat today.",
+   "expect": [
+    "bread"
+   ]
+  },
+  {
+   "turn": "I'm stuck on chapter three of my book.",
+   "expect": [
+    "novel"
+   ]
+  },
+  {
+   "turn": "How many weeks until my race?",
+   "expect": [
+    "fitness"
+   ]
+  },
+  {
+   "turn": "I found original decals for the old bike.",
+   "expect": [
+    "bike_restore"
+   ]
+  },
+  {
+   "turn": "Should I buy a new TV or keep saving?",
+   "expect": [
+    "budget"
+   ]
+  },
+  {
+   "turn": "I scanned another box of old pictures.",
+   "expect": [
+    "photos"
+   ]
+  },
+  {
+   "turn": "Do you like your new walnut speaker box?",
+   "expect": [
+    "kazka_hw"
+   ]
+  },
+  {
+   "turn": "What colour paint did I pick for the bedroom?",
+   "expect": [
+    "move_plan"
+   ]
+  },
+  {
+   "turn": "What's your favourite animal?",
+   "expect": [
+    "k_foxes"
+   ]
+  },
+  {
+   "turn": "Remember when you beat me at chess?",
+   "expect": [
+    "k_chess"
+   ]
+  },
+  {
+   "turn": "That owl was hooting all night again.",
+   "expect": [
+    "k_owls"
+   ]
+  },
+  {
+   "turn": "Let's go stargazing tonight.",
+   "expect": [
+    "k_stars",
+    "k_moon"
+   ]
+  },
+  {
+   "turn": "Sorry I called you a toaster.",
+   "expect": [
+    "k_grudge"
+   ]
+  },
+  {
+   "turn": "What was the snowman called?",
+   "expect": [
+    "c_snow"
+   ]
+  },
+  {
+   "turn": "How much are we spending on Secret Santa presents?",
+   "expect": [
+    "c_santa",
+    "christmas"
+   ]
+  },
+  {
+   "turn": "Thunder's rolling in outside.",
+   "expect": [
+    "k_thunder"
+   ]
+  },
+  {
+   "turn": "Tell me that ghost story again.",
+   "expect": [
+    "c_storm"
+   ]
+  }
+ ],
+ "null_turns": [
+  "What time is it?",
+  "Turn off the living room lights.",
+  "Set a timer for ten minutes.",
+  "What's two hundred and fifty times four?",
+  "How do you spell necessary?",
+  "Okay, thanks.",
+  "Good morning!",
+  "What's the capital of Australia?",
+  "Can you repeat that?",
+  "Never mind.",
+  "How many ounces in a pound?",
+  "What day of the week is it?",
+  "Convert ten miles to kilometres.",
+  "Stop.",
+  "Louder please.",
+  "Who wrote Pride and Prejudice?",
+  "What's the boiling point of water in Fahrenheit?",
+  "Is it a leap year?",
+  "Hang on a second.",
+  "That's all for now."
+ ]
+}

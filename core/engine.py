@@ -41,6 +41,7 @@ from core.turn import (
 )
 from core.tool_manager import ToolManager
 from core.memory_manager import MemoryManager
+from core.recall import shown_recall_ids
 from core.config import config
 
 from core.anthropic_llm_interface import AnthropicLLMInterface
@@ -95,6 +96,11 @@ class AssistantEngine:
 
         # Memory manager for persistent conversation context
         self.memory_manager = MemoryManager(self.config.memory.file_path)
+
+        # Per-turn recall ([recall] enabled); set up in _initialize_recall
+        self.recall_service = None
+        # Ids of the memories injected into the current system prompt
+        self._memory_bank_ids: set = set()
 
         # Endpoint registry (only accessed by engine thread)
         self.endpoints: Dict[str, Dict[str, Callable]] = {}
@@ -512,6 +518,8 @@ class AssistantEngine:
                     role, text, images=images, source=metadata.get('source'))
             state = TurnState(turn_id, self.conversation_manager.conversation_history, opening)
             turn = ActiveTurn(turn_id=turn_id, state=state, metadata=metadata, streaming=streaming)
+            if role == "user" and opening is not None and self.recall_service is not None:
+                turn.recall_for = opening
             turn.thread = threading.Thread(target=self._turn_worker, args=(turn,),
                                            daemon=True, name=f"Turn-{turn_id}")
             self._turn = turn
@@ -531,6 +539,8 @@ class AssistantEngine:
     def _turn_worker(self, turn: ActiveTurn):
         """Turn worker thread body: run the loop, forward its events to the engine."""
         try:
+            if turn.recall_for is not None:
+                self._attach_recall(turn)
             for event in self.conversation_manager.run_turn(
                     turn.state, self.tool_manager, streaming=turn.streaming,
                     cancel_token=turn.token):
@@ -541,6 +551,25 @@ class AssistantEngine:
             traceback.print_exc()
         finally:
             self.request_queue.put(TurnFinishedRequest(turn_id=turn.turn_id))
+
+    def _attach_recall(self, turn: ActiveTurn):
+        """
+        Attach recalled memories to the turn's user message (turn worker).
+
+        Runs before the first LLM call, so the [RECALL] note is part of the
+        message from the start. A failure only costs the note.
+        """
+        message = turn.recall_for
+        try:
+            shown = shown_recall_ids(self.conversation_manager.conversation_history)
+            items = self.recall_service.recall(message.extract_text(), shown_ids=shown)
+            if items:
+                message.recall = items
+                print(f"💭 Recalled {len(items)} memories "
+                      f"({self.recall_service.last_latency_ms:.0f} ms): "
+                      + "; ".join(item['line'] for item in items))
+        except Exception as e:
+            print(f"⚠️  Recall failed: {e}")
 
     def _handle_turn_event(self, turn_id: str, event):
         """
@@ -1075,7 +1104,8 @@ class AssistantEngine:
         resume_history = self.memory_manager.get_resume_history(config.memory.resume_history_count)
         self.llm_interface.system_prompt = config.assistant.get_system_prompt(resume_history=resume_history)
 
-        # Initialize memory system
+        # Initialize per-turn recall, then the memory system (which feeds it)
+        self._initialize_recall()
         self._initialize_memory()
 
         # Initialize tools if enabled
@@ -1131,6 +1161,8 @@ class AssistantEngine:
                 current_prompt, recent_memories
             )
             self.llm_interface.system_prompt = enhanced_prompt
+            self._memory_bank_ids = {m.id for m in recent_memories}
+            self._refresh_recall()
 
             if recent_memories:
                 print(f"   📚 Loaded {self.memory_manager.get_memory_count()} memories")
@@ -1141,6 +1173,38 @@ class AssistantEngine:
             print(f"   ⚠️  Error loading memories: {e}")
             import traceback
             traceback.print_exc()
+
+    def _initialize_recall(self):
+        """
+        Set up per-turn recall when [recall] enabled is on. It shares the
+        embedding model with conversation search ([conversation_search]
+        model_path), loaded here so the first turn doesn't stall on it.
+        """
+        if not self.config.recall.enabled or self.recall_service is not None:
+            return
+        try:
+            from core.embedder import get_embedder
+            from core.recall import RecallService
+            search = self.config.conversation_search
+            embedder = get_embedder(search.model_path, search.tokenizer_path)
+            embedder.load()
+            self.recall_service = RecallService(
+                embedder, self.config.recall.get_index_file(search.index_dir), self.config.recall)
+            print("   💭 Per-turn recall enabled")
+        except Exception as e:
+            print(f"   ⚠️  Recall not available: {e}")
+            self.recall_service = None
+
+    def _refresh_recall(self):
+        """Re-embed the recallable memories (startup and after each sleep or reset)."""
+        if self.recall_service is None:
+            return
+        try:
+            self.recall_service.refresh(self.memory_manager.recallable_memories(),
+                                        self._memory_bank_ids)
+            print(f"   💭 {self.recall_service.size} memories recallable")
+        except Exception as e:
+            print(f"   ⚠️  Recall index refresh failed: {e}")
 
     def _initialize_tools(self, plugin_resources: Dict[str, Any]):
         """Discover and register tools via the tool manifest.
@@ -1201,7 +1265,8 @@ class AssistantEngine:
         except Exception as e:
             print(f"   ⚠️  Cache warmup error: {e}")
 
-    def _wake_internal(self, timer_id: str, delay_description: str, reason: str = ""):
+    def _wake_internal(self, timer_id: str, delay_description: str, reason: str = "",
+                       missed_due_at: str = ""):
         """
         Handle a self-wake timer firing (called by engine thread via WakeRequest).
 
@@ -1209,6 +1274,8 @@ class AssistantEngine:
             timer_id: Scheduler's internal timer ID
             delay_description: The human-readable delay that was set
             reason: The assistant's note to itself about why it scheduled the wake
+            missed_due_at: When the wake was due, if it fires late because the
+                assistant wasn't running then
         """
         from datetime import datetime
 
@@ -1217,6 +1284,13 @@ class AssistantEngine:
         now = datetime.now().astimezone()
         notice = (f"schedule_self_wake: The wake you set for '{delay_description}' has fired "
                   f"(ID: {timer_id}). It is now {now:%A %Y-%m-%d %H:%M %Z}.")
+        if missed_due_at:
+            try:
+                due = datetime.fromisoformat(missed_due_at).astimezone()
+                notice += (f" It was due {due:%A %Y-%m-%d %H:%M %Z}, while you were not running, "
+                           "so it fires late.")
+            except ValueError:
+                pass
         if reason:
             # The conversation may have been reset (sleep cycle) since scheduling,
             # so the reason is the only reliable record of why this wake exists.

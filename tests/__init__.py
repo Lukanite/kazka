@@ -7,8 +7,9 @@ behave the same on every machine:
 - Settings come from tests/test_settings.toml, not assistant_settings.toml,
   and Kazka's environment-variable overrides (LLM_API_URL and so on) are
   ignored.
-- The memory file, conversation logs, backups and search index live in a
-  temporary directory that is removed when the run ends.
+- The memory file, conversation logs, backups, search and recall indexes
+  live in a temporary directory that is removed when the run ends, and
+  self-wake timers aren't saved to disk.
 - The working directory is the repo root, so relative paths such as
   prompts/ resolve wherever the tests are started from.
 
@@ -64,3 +65,7 @@ config.memory.file_path = os.path.join(SCRATCH_DIR, "memories.json")
 config.memory.conversation_log_dir = os.path.join(SCRATCH_DIR, "log")
 config.memory.memory_backup_dir = os.path.join(SCRATCH_DIR, "log")
 config.conversation_search.index_dir = os.path.join(SCRATCH_DIR, "search_index")
+config.recall.index_file = os.path.join(SCRATCH_DIR, "search_index", "memory_index.npz")
+# Timers stay in memory, so one test's timers are never restored in another;
+# the persistence tests give the scheduler a file of their own.
+config.scheduler.timers_file = None

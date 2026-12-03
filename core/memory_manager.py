@@ -21,6 +21,58 @@ from core.anthropic_llm_interface import AnthropicLLMInterface
 FACT_CATEGORIES = ('user_fact', 'preference', 'event', 'project', 'self_fact')
 
 
+def relative_time(timestamp: str, now: Optional[datetime] = None) -> str:
+    """
+    Calculate a human-readable relative time string.
+
+    Args:
+        timestamp: ISO format timestamp string
+        now: The time to measure from (default: the current time)
+
+    Returns:
+        Bare, human-readable relative time with no surrounding punctuation
+        (e.g., "2 days ago", "last week"). Empty string for same-day or
+        unparseable timestamps; callers supply their own wording for that
+        case (e.g. "less than a day ago").
+    """
+    try:
+        memory_time = datetime.fromisoformat(timestamp)
+        if now is None:
+            now = datetime.now(memory_time.tzinfo)  # Preserve timezone if present
+        elif memory_time.tzinfo is None and now.tzinfo is not None:
+            now = now.astimezone().replace(tzinfo=None)  # Naive times are local
+        elif memory_time.tzinfo is not None and now.tzinfo is None:
+            now = now.astimezone(memory_time.tzinfo)
+
+        delta = now - memory_time
+
+        # Handle future timestamps (shouldn't happen, but handle gracefully)
+        if delta.total_seconds() < 0:
+            return ""
+
+        days = delta.days
+        if days == 0:
+            return ""  # Same day; caller supplies its own wording
+        elif days == 1:
+            return "yesterday"
+        elif days < 7:
+            return f"{days} days ago"
+        elif days < 14:
+            return "last week"
+        elif days < 30:
+            weeks = days // 7
+            return f"{weeks} week{'s' if weeks > 1 else ''} ago"
+        elif days < 60:
+            return "last month"
+        else:
+            months = days // 30
+            return f"{months} month{'s' if months > 1 else ''} ago"
+
+    except Exception as e:
+        print(f"⚠️ Failed to parse timestamp {timestamp}: {e}")
+        return ""
+
+
 @dataclass
 class Memory:
     """Represents a single memory entry."""
@@ -31,6 +83,7 @@ class Memory:
     importance_score: Optional[float] = None
     access_count: int = 0
     source: Optional[str] = None  # "<log file>:<line>" of the source exchange, or "<log file>" for summaries
+    last_recalled: Optional[str] = None  # When a per-turn recall of this memory was last used
 
     # Set only on archived memories
     archived_at: Optional[str] = None
@@ -176,6 +229,7 @@ class MemoryManager:
             - assistant_response: concatenated text from any assistant messages
               in the turn (tool calls and tool results are skipped)
             - timestamp: timestamp of the user message starting the turn
+            - recalled: ids of memories recalled for the turn, when there were any
 
         Args:
             history: LLM conversation history as a list of HistoryMessage
@@ -204,6 +258,9 @@ class MemoryManager:
                     "assistant_response": "",
                     "timestamp": msg.timestamp,
                 }
+                recalled = [item.get("id") for item in (msg.recall or ()) if item.get("id")]
+                if recalled:
+                    current["recalled"] = recalled
                 assistant_parts = []
                 continue
 
@@ -263,18 +320,46 @@ class MemoryManager:
         except (TypeError, ValueError):
             return ""
 
-    def _format_numbered_conversation(self, conversation_log: List[Dict]) -> str:
-        """Format exchanges as e1, e2, ... with their times, so operations can cite them."""
+    def _format_numbered_conversation(self, conversation_log: List[Dict],
+                                      id_to_code: Optional[Dict[str, str]] = None) -> str:
+        """
+        Format exchanges as e1, e2, ... with their times, so operations can
+        cite them. Memories recalled for an exchange are listed by code
+        between the user's words and the reply.
+        """
         lines = []
         for number, entry in enumerate(conversation_log, start=1):
             when = self._format_exchange_time(entry.get('timestamp'))
             lines.append(f"[e{number}] ({when})" if when else f"[e{number}]")
             lines.append(f"User: {entry['user_input']}")
+            codes = [id_to_code[i] for i in entry.get('recalled', ()) if id_to_code and i in id_to_code]
+            if codes:
+                lines.append(f"(Recalled for {config.assistant.name} before replying: {', '.join(codes)})")
             lines.append(f"{config.assistant.name}: {entry.get('assistant_response', '')}")
             lines.append("")  # Empty line for readability
         return "\n".join(lines)
 
-    def _extract_from_conversation_log(self, conversation_log: List[Dict]) -> Tuple[List[Dict], Dict[str, Memory]]:
+    def _find_memory(self, memory_id: str) -> Optional[Memory]:
+        """An active or archived memory by id."""
+        for memory in self.memories:
+            if memory.id == memory_id:
+                return memory
+        for memory in self.archived:
+            if memory.id == memory_id:
+                return memory
+        return None
+
+    def recallable_memories(self) -> List[Memory]:
+        """
+        Memories per-turn recall may bring up: every active memory, plus
+        archived ones culled only for being over a category limit (still
+        true, just pushed out of the memory bank).
+        """
+        from core.recall import is_recallable
+        return list(self.memories) + [m for m in self.archived if is_recallable(m, archived=True)]
+
+    def _extract_from_conversation_log(self, conversation_log: List[Dict]) \
+            -> Tuple[List[Dict], Dict[str, Memory], List[Dict], Dict[str, Memory]]:
         """
         Ask the LLM how a conversation should change the memory bank.
 
@@ -282,15 +367,21 @@ class MemoryManager:
         LLM can name the ones to update, merge or retire. Conversation
         summaries are left out: they record what happened and aren't edited.
 
+        Memories recalled for an exchange during the session are listed by
+        code too: an active fact by its m code, anything else (a summary, or
+        a memory archived for being over a limit) by an r code. The LLM marks
+        each as used, ignored or contradicted by the reply.
+
         Args:
             conversation_log: Derived list of {user_input, assistant_response, timestamp} dicts
 
         Returns:
-            (operations, code_to_memory). The operations are dicts exactly as
-            the LLM returned them; _apply_operations validates them.
+            (operations, code_to_memory, recall_use, recall_codes). The
+            operations and recall_use entries are dicts exactly as the LLM
+            returned them; _apply_operations and _apply_recall_use validate them.
         """
         if not conversation_log:
-            return [], {}
+            return [], {}, [], {}
 
         facts = [m for m in self.memories if m.category in FACT_CATEGORIES]
         code_to_memory = {f"m{i}": m for i, m in enumerate(facts, start=1)}
@@ -300,6 +391,28 @@ class MemoryManager:
             for code, m in code_to_memory.items()
         ) or "(none yet)"
 
+        # Codes for recalled memories: m codes where they have one, else r codes
+        id_to_code = {m.id: code for code, m in code_to_memory.items()}
+        recall_codes: Dict[str, Memory] = {}
+        extra: List[Tuple[str, Memory]] = []
+        for entry in conversation_log:
+            for memory_id in entry.get('recalled', ()):
+                if memory_id in id_to_code and id_to_code[memory_id] in recall_codes:
+                    continue
+                memory = self._find_memory(memory_id)
+                if memory is None:
+                    continue
+                code = id_to_code.get(memory_id)
+                if code is None:
+                    code = f"r{len(extra) + 1}"
+                    id_to_code[memory_id] = code
+                    extra.append((code, memory))
+                recall_codes[code] = memory
+        recalled_text = "\n".join(
+            f"{code} [{m.category}, {self._get_relative_time(m.timestamp) or 'today'}]: {m.content}"
+            for code, m in extra
+        ) or "(none)"
+
         print(f"🧠 Analyzing conversation with {len(conversation_log)} exchanges and {len(facts)} existing memories...")
 
         # Use safe string replacement to avoid format placeholder issues.
@@ -308,7 +421,9 @@ class MemoryManager:
         prompt = self.prompts['memory_extraction'] \
             .replace("{assistant_name}", config.assistant.name) \
             .replace("{existing_memories}", existing_memories_text) \
-            .replace("{conversation_text}", self._format_numbered_conversation(conversation_log))
+            .replace("{recalled_memories}", recalled_text) \
+            .replace("{conversation_text}", self._format_numbered_conversation(
+                conversation_log, id_to_code if recall_codes else None))
 
         # Debug: Print the full request being sent
         print(f"\n📤 MEMORY UPDATE REQUEST TO LLM:")
@@ -325,11 +440,15 @@ class MemoryManager:
 
         if not response or not response.strip():
             print("⚠️ Empty response from LLM during memory extraction")
-            return [], code_to_memory
+            return [], code_to_memory, [], recall_codes
 
         result = self._parse_json_object(self._remove_thinking_blocks(response))
         if result is None:
-            return [], code_to_memory
+            return [], code_to_memory, [], recall_codes
+
+        recall_use = result.get('recall_use')
+        if not isinstance(recall_use, list):
+            recall_use = []
 
         operations = result.get('operations')
         if operations is None and isinstance(result.get('extracted'), list):
@@ -338,9 +457,45 @@ class MemoryManager:
 
         if not isinstance(operations, list):
             print("⚠️ Memory update response has no 'operations' list")
-            return [], code_to_memory
+            return [], code_to_memory, recall_use, recall_codes
 
-        return operations, code_to_memory
+        return operations, code_to_memory, recall_use, recall_codes
+
+    def _apply_recall_use(self, recall_use: List[Dict], recall_codes: Dict[str, Memory],
+                          conversation_log: List[Dict]):
+        """
+        Count the recalled memories the reply actually used.
+
+        A used memory gets access_count + 1 and last_recalled set to the last
+        exchange it was recalled for. A memory marked ignored, or not
+        mentioned, is left alone: missing a boost costs it nothing. A
+        contradicted one is reported, since either the memory or the reply
+        was wrong; the extractor can update or retire it in the same answer.
+        Unknown codes and verdicts are skipped.
+        """
+        now = datetime.now().isoformat()
+        seen = set()
+        for verdict in recall_use:
+            if not isinstance(verdict, dict):
+                continue
+            code = verdict.get('id')
+            use = verdict.get('use')
+            if not isinstance(code, str) or code not in recall_codes or code in seen:
+                print(f"⚠️ Skipping recall verdict (unknown or repeated code): {verdict}")
+                continue
+            if use not in ('used', 'ignored', 'contradicted'):
+                print(f"⚠️ Skipping recall verdict (unknown use): {verdict}")
+                continue
+            seen.add(code)
+            memory = recall_codes[code]
+            if use == 'used':
+                memory.access_count += 1
+                memory.last_recalled = next(
+                    (e.get('timestamp') for e in reversed(conversation_log)
+                     if memory.id in e.get('recalled', ()) and e.get('timestamp')), now)
+                print(f"🔁 Recalled memory used: {memory.content}")
+            elif use == 'contradicted':
+                print(f"⚠️ Recalled memory contradicted by the reply: {memory.content}")
 
     @staticmethod
     def _exchange_index(reference: Any, count: int) -> Optional[int]:
@@ -372,7 +527,9 @@ class MemoryManager:
         being deleted, with superseded_by pointing at their replacement.
         Invalid operations are skipped with a warning: an unknown op, missing
         content, an invalid category, an unknown code, or a code an earlier
-        operation already used.
+        operation already used. A code may name an already archived memory
+        (a recalled one over a limit); it then stays archived with the new
+        reason, so recall no longer brings it back.
 
         Args:
             operations: Operation dicts as returned by the LLM
@@ -406,7 +563,8 @@ class MemoryManager:
             memory.archived_at = now
             memory.archived_reason = reason
             memory.superseded_by = superseded_by
-            self.archived.append(memory)
+            if not any(m is memory for m in self.archived):
+                self.archived.append(memory)
             archived_ids.add(memory.id)
 
         def skip(op: Any, why: str):
@@ -448,7 +606,8 @@ class MemoryManager:
                                 category=category if category in FACT_CATEGORIES else old.category,
                                 timestamp=timestamp, source=source,
                                 importance_score=old.importance_score,
-                                access_count=old.access_count)
+                                access_count=old.access_count,
+                                last_recalled=old.last_recalled)
                 added.append(memory)
                 archive(old, "updated", memory.id)
                 print(f"✏️  Updated memory: {old.content} → {content}")
@@ -469,7 +628,9 @@ class MemoryManager:
                 memory = Memory(id="", content=content,
                                 category=category if category in FACT_CATEGORIES else targets[0].category,
                                 timestamp=timestamp, source=source,
-                                access_count=sum(m.access_count for m in targets))
+                                access_count=sum(m.access_count for m in targets),
+                                last_recalled=max((m.last_recalled for m in targets if m.last_recalled),
+                                                  default=None))
                 added.append(memory)
                 for old in targets:
                     archive(old, "merged", memory.id)
@@ -518,8 +679,16 @@ class MemoryManager:
             log_name = os.path.basename(log_path) if log_path else None
 
             if conversation_log:
-                operations, code_to_memory = self._extract_from_conversation_log(conversation_log)
-                self._apply_operations(operations, code_to_memory, conversation_log, log_name)
+                operations, code_to_memory, recall_use, recall_codes = \
+                    self._extract_from_conversation_log(conversation_log)
+                # Count recall use first: an update below copies access_count over
+                self._apply_recall_use(recall_use, recall_codes, conversation_log)
+                # A recalled fact archived over a limit (an r code) can be
+                # corrected too, so a wrong one stops coming back
+                editable = dict(code_to_memory)
+                editable.update({code: m for code, m in recall_codes.items()
+                                 if code not in editable and m.category in FACT_CATEGORIES})
+                self._apply_operations(operations, editable, conversation_log, log_name)
 
                 print("📝 Creating conversation summary...")
                 conversation_summary = self._create_conversation_summary(conversation_log)
@@ -943,55 +1112,8 @@ class MemoryManager:
         return selected_memories
 
     def _get_relative_time(self, timestamp: str) -> str:
-        """
-        Calculate a human-readable relative time string.
-
-        Args:
-            timestamp: ISO format timestamp string
-
-        Returns:
-            Bare, human-readable relative time with no surrounding punctuation
-            (e.g., "2 days ago", "last week"). Empty string for same-day or
-            unparseable timestamps; callers supply their own wording for that
-            case (e.g. "less than a day ago").
-        """
-        try:
-            # Parse the timestamp
-            memory_time = datetime.fromisoformat(timestamp)
-            now = datetime.now(memory_time.tzinfo)  # Preserve timezone if present
-
-            # Calculate the difference
-            delta = now - memory_time
-
-            # Handle future timestamps (shouldn't happen, but handle gracefully)
-            if delta.total_seconds() < 0:
-                return ""
-
-            # Calculate days
-            days = delta.days
-
-            # Return appropriate string
-            if days == 0:
-                return ""  # Same day; caller supplies its own wording
-            elif days == 1:
-                return "yesterday"
-            elif days < 7:
-                return f"{days} days ago"
-            elif days < 14:
-                return "last week"
-            elif days < 30:
-                weeks = days // 7
-                return f"{weeks} week{'s' if weeks > 1 else ''} ago"
-            elif days < 60:
-                return "last month"
-            else:
-                months = days // 30
-                return f"{months} month{'s' if months > 1 else ''} ago"
-
-        except Exception as e:
-            # If we can't parse the timestamp, return empty string
-            print(f"⚠️ Failed to parse timestamp {timestamp}: {e}")
-            return ""
+        """Bare relative time ("2 days ago"), or "" for same-day or unparseable; see relative_time()."""
+        return relative_time(timestamp)
 
     def inject_into_prompt(self, system_prompt: str, memories: List[Memory]) -> str:
         """
@@ -1068,8 +1190,8 @@ class MemoryManager:
             for i, memory in enumerate(sorted_conversations):
                 # Uniform header that always qualifies the conversation with when
                 # it happened; same-day conversations get an explicit phrasing.
-                relative_time = self._get_relative_time(memory.timestamp) or "less than a day ago"
-                memory_context += f"Conversation ({relative_time}):\n"
+                when = self._get_relative_time(memory.timestamp) or "less than a day ago"
+                memory_context += f"Conversation ({when}):\n"
                 for line in memory.content.splitlines():
                     if line:
                         memory_context += f"  {line}\n"
