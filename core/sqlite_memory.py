@@ -25,10 +25,24 @@ for the JSON file still happens, with these changes:
 
 All of one sleep's changes are written in one transaction, so a failure
 leaves the store as it was.
+
+Phase 3 adds:
+
+- A sleep queue. Each saved session is queued, and marked done in the
+  same transaction as its memories. One that fails (the LLM gave no
+  answer, the sleep was interrupted) stays pending and is consolidated from
+  its log file by the next sleep, oldest first.
+- With [self_model] enabled, Kazka's self-model (core/self_model.py): each
+  sleep rebuilds it from the memories that shaped her most, and each
+  session starts with a standing context built at sleep: the self-model
+  after the character prompt ({self_model} in system_prompt.txt), and in
+  {memory_bank} the pinned and strongest facts about the user, her open
+  threads and a gist of the last session, within fixed token budgets.
 """
 
+import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
 from core.config import config
@@ -37,6 +51,42 @@ from core.memory_store import (
     ABOUT, CO_OCCURS, ENTITY_TYPES, MENTIONS, Episode, MemoryStore, match_aliases,
     normalise_alias, strength,
 )
+from core.memory_manager import relative_time
+from core.self_model import CHARS_PER_TOKEN, SelfModelBuilder, SelfModelKeeper
+
+# Sessions a single sleep catches up on, besides the current one
+MAX_PENDING_PER_SLEEP = 5
+
+# With no conversation log to group by, the last session's gist is the
+# scenes of this many hours before the newest one.
+GIST_HOURS = 6
+
+
+def _parse_time(timestamp: Optional[str]) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(timestamp) if timestamp else None
+    except (TypeError, ValueError):
+        return None
+
+
+class SleepTaskFailed(Exception):
+    """An LLM call during sleep gave no answer, so the session should be tried again later."""
+
+
+class _StrictLLM:
+    """The task LLM, but an empty answer (a failed request) raises SleepTaskFailed."""
+
+    def __init__(self, llm):
+        self._llm = llm
+
+    def query_chat_for_task(self, prompt, *args, **kwargs):
+        response = self._llm.query_chat_for_task(prompt, *args, **kwargs)
+        if not response or not str(response).strip():
+            raise SleepTaskFailed("the LLM gave no answer")
+        return response
+
+    def __getattr__(self, name):
+        return getattr(self._llm, name)
 
 # Words too common to say two texts share a topic
 _COMMON = {
@@ -55,7 +105,9 @@ class SqliteMemoryManager(MemoryManager):
     """MemoryManager on the SQLite store. See the module docstring."""
 
     def __init__(self, db_path: Optional[str] = None, import_from: Optional[str] = None,
-                 settings=None):
+                 settings=None, self_settings=None):
+        # Read by _load_prompts, which the base class calls
+        self.self_settings = self_settings or config.self_model
         # memory_file is the JSON file imported on first start
         super().__init__(import_from or config.memory.file_path)
         self.settings = settings or config.memory
@@ -66,14 +118,29 @@ class SqliteMemoryManager(MemoryManager):
         # Set by the engine when recall has loaded the embedding model; used
         # to pick the facts a sleep update is shown
         self.embedder = None
+        self._embedder_tried = False
         self._session_entities: Set[str] = set()
+        # The self-model ([self_model] enabled)
+        self.self_keeper = SelfModelKeeper(self.store, self.self_settings.file_path,
+                                           config.assistant.character_prompt_file)
+        self.self_builder = SelfModelBuilder(self, self.self_settings, self.self_keeper,
+                                             config.assistant._load_character_prompt,
+                                             config.assistant.name)
+
+    @property
+    def self_model_enabled(self) -> bool:
+        return bool(self.self_settings.enabled)
 
     def _load_prompts(self) -> Dict[str, str]:
         prompts = super()._load_prompts()
-        path = config.memory.get_prompt_file('episode_encoding')
-        with open(path, 'r', encoding='utf-8') as f:
-            prompts['episode_encoding'] = f.read().strip()
-        print("📝 Loaded prompt: episode_encoding")
+        names = ['episode_encoding']
+        if self.self_settings.enabled:
+            names += ['self_reflection', 'self_judge']
+        for name in names:
+            path = config.memory.get_prompt_file(name)
+            with open(path, 'r', encoding='utf-8') as f:
+                prompts[name] = f.read().strip()
+            print(f"📝 Loaded prompt: {name}")
         return prompts
 
     # ------------------------------------------------------------------
@@ -102,6 +169,21 @@ class SqliteMemoryManager(MemoryManager):
             print(f"❌ Error loading memories from {self.db_path}: {e}")
             self.memories, self.archived, self.episodes = [], [], []
             self._rebuild_views()
+        if self.self_model_enabled:
+            self._load_self_model()
+
+    def _load_self_model(self):
+        """Seed the self-model the first time, and take in hand edits of self_model.md."""
+        try:
+            if self.store.get_meta('self_model_seeded_at') is None:
+                self.store.set_meta('self_model_seeded_at', datetime.now().isoformat())
+                if not self.self_keeper.has_versions():
+                    version = self.self_keeper.seed([m for m in self.memories if m.category == 'self_fact'])
+                    if version:
+                        print(f"🪞 Seeded the self-model (version {version}) in {self.self_keeper.file_path}")
+            self.self_keeper.sync_file()
+        except Exception as e:
+            print(f"⚠️ Couldn't load the self-model: {e}")
 
     def _save_to_file(self):
         """Write facts and episodes to the store (one transaction)."""
@@ -122,6 +204,7 @@ class SqliteMemoryManager(MemoryManager):
 
     def clear_all_memories(self):
         self.store.clear()
+        self.store._execute("DELETE FROM meta WHERE key IN ('standing_context', 'self_model_seeded_at')")
         self.memories, self.archived, self.episodes = [], [], []
         self._rebuild_views()
         print("🗑️ All memories cleared")
@@ -172,6 +255,9 @@ class SqliteMemoryManager(MemoryManager):
         by strength (faded ones only to fill a category that has nothing
         stronger), and the newest episodes in place of summaries.
         """
+        if self.self_model_enabled:
+            selected = self._standing_memories()
+            return selected[:limit] if limit is not None else selected
         now = datetime.now()
         s = config.memory
         caps = (('user_fact', s.max_user_facts), ('self_fact', s.max_self_facts),
@@ -236,6 +322,11 @@ class SqliteMemoryManager(MemoryManager):
             memory.state = 'active'
             if memory.id in self._episode_views:
                 self._sync_episode(memory)
+                # A memory that keeps coming back shapes her a little more
+                episode = next((e for e in self.episodes if e.id == memory.id), None)
+                if episode is not None and episode.personality_impact > 0:
+                    episode.personality_impact = round(min(1.0, episode.personality_impact
+                                                           + self.self_settings.impact_boost), 3)
 
     def _manage_memory_limits(self):
         """No caps with the store: fading decides what stays in front of Kazka."""
@@ -270,20 +361,79 @@ class SqliteMemoryManager(MemoryManager):
     # Sleep
     # ------------------------------------------------------------------
 
+    def pending_sleep_sessions(self) -> int:
+        """Saved sessions still waiting to be consolidated (a sleep failed or was interrupted)."""
+        try:
+            return len(self.store.pending_sessions())
+        except Exception:
+            return 0
+
     def process_and_save(self, history, log_path: Optional[str] = None):
         """
-        One sleep on the store: encode episodes, link entities, reconcile
-        the related facts, count recall use, fade, and save, with every
-        write in one transaction.
+        One sleep on the store. Sessions an earlier sleep didn't finish are
+        consolidated first, oldest first, from their logs; then this one.
+        Each is encoded into episodes, linked, reconciled, counted for
+        recall use, faded and saved in one transaction. Then, with the
+        self-model on, Kazka's self-model is rebuilt and the next session's
+        standing context is chosen.
         """
         conversation_log = self.derive_conversation_log(history)
-        if not conversation_log:
+        path = os.path.abspath(log_path) if log_path else None
+        if path and conversation_log:
+            self.store.queue_session(path)
+        pending = [row['log_file'] for row in self.store.pending_sessions() if row['log_file'] != path]
+        if not conversation_log and not pending:
             print("🧠 No conversation to process")
             return
 
         self._backup_memories_to_log()
-        log_name = os.path.basename(log_path) if log_path else None
+        consolidated = 0
+        if pending:
+            print(f"🧠 Catching up on {min(len(pending), MAX_PENDING_PER_SLEEP)} of {len(pending)} "
+                  f"earlier sessions that weren't consolidated")
+        for older in pending[:MAX_PENDING_PER_SLEEP]:
+            older_log = self._read_log(older)
+            if older_log is None:
+                self.store.finish_session(older, False, "the log file can't be read", give_up=True)
+                continue
+            consolidated += self._consolidate(older_log, older)
+        if conversation_log:
+            consolidated += self._consolidate(conversation_log, path)
 
+        if consolidated and self.self_model_enabled:
+            try:
+                self.self_builder.rebuild()
+            except Exception as e:
+                print(f"❌ Error rebuilding the self-model (the live version stays): {e}")
+                import traceback
+                traceback.print_exc()
+            try:
+                self._choose_standing_context()
+            except Exception as e:
+                print(f"⚠️ Couldn't choose the standing context: {e}")
+
+    @staticmethod
+    def _read_log(path: str) -> Optional[List[Dict]]:
+        """A saved conversation log's exchanges, or None if it can't be read."""
+        try:
+            with open(path, encoding='utf-8') as f:
+                entries = [json.loads(line) for line in f if line.strip()]
+        except (OSError, ValueError) as e:
+            print(f"⚠️ Can't read {path}: {e}")
+            return None
+        return [e for e in entries if isinstance(e, dict)]
+
+    def _consolidate(self, conversation_log: List[Dict], log_path: Optional[str]) -> bool:
+        """
+        Form memories from one session, writing everything (and marking the
+        session done in the sleep queue) in one transaction.
+
+        Returns:
+            Whether the session was consolidated; if not, it stays queued
+        """
+        log_name = os.path.basename(log_path) if log_path else None
+        task_llm = self.llm
+        self.llm = _StrictLLM(task_llm)
         try:
             # The LLM calls come first, so nothing is written while they run
             episodes = self._encode_episodes(conversation_log, log_name)
@@ -292,7 +442,13 @@ class SqliteMemoryManager(MemoryManager):
                 self._extract_from_conversation_log(conversation_log)
         except Exception as e:
             print(f"❌ Error forming memories: {e}")
-            return
+            if log_path:
+                state = self.store.finish_session(log_path, False, str(e)[:500])
+                print(f"   This session will be tried again at the next sleep" if state == 'pending'
+                      else f"   This session failed too often and won't be tried again ({log_name})")
+            return False
+        finally:
+            self.llm = task_llm
 
         try:
             with self.store.transaction():
@@ -315,13 +471,157 @@ class SqliteMemoryManager(MemoryManager):
 
                 faded, active = self._apply_fading()
                 self._save_to_file()
+                if log_path:
+                    self.store.finish_session(log_path, True)
             print(f"✅ Saved {len(episodes)} episodes; {active} memories active, {faded} faded, "
                   f"{len(self.archived)} archived")
+            return True
         except Exception as e:
             print(f"❌ Error saving memories (nothing was written): {e}")
             import traceback
             traceback.print_exc()
             self.load_memories()
+            if log_path:
+                self.store.finish_session(log_path, False, str(e)[:500])
+            return False
+
+    # -- the self-model and standing context ---------------------------
+
+    def self_model_embedder(self):
+        """
+        The embedding model for the self-model's drift alarm: recall's if
+        it's loaded, otherwise [conversation_search]'s model if its files
+        are there. None without one.
+        """
+        if self.embedder is not None or self._embedder_tried:
+            return self.embedder
+        self._embedder_tried = True
+        try:
+            search = config.conversation_search
+            if os.path.exists(search.model_path) and os.path.exists(search.tokenizer_path):
+                from core.embedder import get_embedder
+                embedder = get_embedder(search.model_path, search.tokenizer_path)
+                embedder.load()
+                self.embedder = embedder
+        except Exception as e:
+            print(f"⚠️ Couldn't load the embedding model: {e}")
+        return self.embedder
+
+    def _choose_standing_context(self, now: Optional[datetime] = None) -> Dict:
+        """
+        Choose what the next session starts with and keep the choice in the
+        store: pinned facts, then the strongest facts about the user, within
+        [self_model] facts_tokens; and the last session's episodes as its
+        gist, within gist_tokens. The self-model and open threads are read
+        from the live version when the session starts.
+        """
+        now = now or datetime.now()
+        s = self.self_settings
+        facts = [m for m in self.memories if m.category in FACT_CATEGORIES and m.category != 'self_fact'
+                 and (m.state == 'active' or m.pinned)]
+        facts.sort(key=lambda m: (m.pinned, self.strength_of(m, now)), reverse=True)
+        chosen, used = [], 0
+        for memory in facts:
+            cost = len(memory.content) + 5
+            if used + cost > s.facts_tokens * CHARS_PER_TOKEN:
+                continue
+            chosen.append(memory.id)
+            used += cost
+
+        scenes = [e for e in self.episodes if e.state != 'archived' and e.level == 0]
+        gist, used = [], 0
+        if scenes:
+            newest = max(scenes, key=lambda e: e.timestamp or "")
+            if newest.log_file:
+                session = [e for e in scenes if e.log_file == newest.log_file]
+            else:   # no log to group by: the scenes of the few hours before the newest
+                since = (_parse_time(newest.timestamp) or now) - timedelta(hours=GIST_HOURS)
+                session = [e for e in scenes if not e.log_file
+                           and (_parse_time(e.timestamp) or since) >= since]
+            for episode in sorted(session, key=lambda e: e.timestamp or ""):
+                cost = len(episode.text) + 5
+                if used + cost > s.gist_tokens * CHARS_PER_TOKEN:
+                    break
+                gist.append(episode.id)
+                used += cost
+
+        live = self.self_keeper.store.self_version()
+        choice = {'built_at': now.isoformat(), 'version': live['version'] if live else None,
+                  'facts': chosen, 'gist': gist}
+        self.store.set_meta('standing_context', json.dumps(choice))
+        return choice
+
+    def _standing_memories(self) -> List[Memory]:
+        """The facts and gist episodes the standing context chose (chosen now if it never was)."""
+        raw = self.store.get_meta('standing_context')
+        choice = json.loads(raw) if raw else None
+        known = {m.id: m for m in self.memories}
+        if choice is None or any(i not in known for i in choice.get('facts', ())) \
+                or any(i not in self._episode_views for i in choice.get('gist', ())):
+            choice = self._choose_standing_context()
+        return [known[i] for i in choice['facts'] if i in known] + \
+            [self._episode_views[i] for i in choice['gist'] if i in self._episode_views]
+
+    def inject_into_prompt(self, system_prompt: str, memories: List[Memory]) -> str:
+        """
+        With the self-model on, the standing context: the live self-model
+        after the character prompt, and the memory bank (facts, open
+        threads, the last session's gist). Otherwise as before.
+        """
+        if not self.self_model_enabled:
+            return super().inject_into_prompt(system_prompt, memories)
+        now = datetime.now()
+        s = self.self_settings
+        live = self.self_keeper.live()
+        personality = live.to_prompt(now, s.self_tokens) if live else ""
+        bank = self._standing_bank(memories, live, now)
+        if "{self_model}" in system_prompt:
+            system_prompt = system_prompt.replace("{self_model}", personality)
+        else:
+            bank = personality + bank
+        if "{memory_bank}" in system_prompt:
+            return system_prompt.replace("{memory_bank}", bank)
+        return system_prompt + bank
+
+    def _standing_bank(self, memories: List[Memory], live, now: datetime) -> str:
+        s = self.self_settings
+        facts = [m for m in memories if m.category != 'conversation']
+        scenes = [m for m in memories if m.category == 'conversation']
+        threads = []
+        if live is not None:
+            used = 0
+            for item in live.open_threads(now, s.thread_days):
+                if item.due:
+                    due = datetime.fromisoformat(item.due).date()
+                    days = (due - now.date()).days
+                    when = ("due today" if days == 0 else "due tomorrow" if days == 1
+                            else f"due {due:%a %b} {due.day}" if days > 1 else f"was due {due:%b} {due.day}")
+                    line = f"{item.text} ({when})"
+                else:
+                    line = item.text
+                if used + len(line) > s.threads_tokens * CHARS_PER_TOKEN:
+                    break
+                threads.append(line)
+                used += len(line)
+        if not (facts or scenes or threads):
+            return ""
+        out = ["", "=== MEMORY BANK ===",
+               "What you know from earlier conversations. More comes to mind as you talk."]
+        if facts:
+            out.append("")
+            out.append("ABOUT THE USER:")
+            out += [f"  - {m.content}" for m in facts]
+        if threads:
+            out.append("")
+            out.append("OPEN THREADS (things you meant to follow up):")
+            out += [f"  - {line}" for line in threads]
+        if scenes:
+            when = relative_time(scenes[-1].timestamp, now) or "less than a day ago"
+            out.append("")
+            out.append(f"LAST TIME ({when}):")
+            out += [f"  - {m.content}" for m in scenes]
+        out.append("=== END MEMORY BANK ===")
+        return "\n".join(out) + "\n"
 
     # -- encoding ------------------------------------------------------
 
@@ -390,6 +690,8 @@ class SqliteMemoryManager(MemoryManager):
             importance = number(item.get('importance'), 1, 5, 3)
             impact = number(item.get('personality_impact'), 0, 1, 0.0)
             kind = item.get('impact_kind') if item.get('impact_kind') in ('mood', 'trait') else None
+            source = item.get('impact_source') if item.get('impact_source') in ('observed', 'asserted') \
+                else 'observed'
             entities = []
             for entity in item.get('entities') or ():
                 if not isinstance(entity, dict) or not isinstance(entity.get('name'), str) \
@@ -408,6 +710,7 @@ class SqliteMemoryManager(MemoryManager):
                 arousal=number(item.get('arousal'), 0, 1, 0.0),
                 salience=round(importance / 5, 2), personality_impact=impact,
                 impact_kind=kind if impact > 0 else None,
+                impact_source=source if impact > 0 else None,
                 stability=(self.settings.important_stability_days if importance >= 4
                            else self.settings.stability_days),
                 entities=entities))

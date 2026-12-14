@@ -291,6 +291,33 @@ class MemoryConfig:
 
 
 @dataclass
+class SelfModelConfig:
+    """
+    Kazka's self-model (memory design, phase 3). Each sleep rebuilds her
+    current personality from the memories that shaped her most, checks it
+    against the character prompt, and adds it after the character prompt.
+    Needs [memory] backend = "sqlite".
+    """
+    enabled: bool = False
+    file_path: str = "self_model.md"   # The live version, readable and editable
+    max_memories: int = 40              # Most memories one rebuild is shown
+    min_score: float = 0.1              # Impact x strength below this is left out
+    mood_half_life_days: float = 2.0    # How fast a mood fades
+    trait_min_days: int = 2             # Days a trait needs evidence from to count as stable
+    asserted_weight: float = 0.5        # Weight of what the user said about her, against what she did
+    impact_boost: float = 0.1           # Impact added when a recalled memory was used
+    judge: bool = True                  # Check each rebuild against the character prompt and pins
+    drift_threshold: float = 0.8        # Below this similarity to last week's version, ask before using it
+    drift_days: int = 7
+    # Standing context: what each session starts with, in rough tokens
+    self_tokens: int = 400
+    facts_tokens: int = 450
+    threads_tokens: int = 150
+    gist_tokens: int = 200
+    thread_days: int = 7                # Open threads due within this many days, or this recently overdue
+
+
+@dataclass
 class ConversationSearchConfig:
     """Configuration for semantic search over conversation logs."""
     enabled: bool = False  # Disabled by default until model is set up
@@ -431,6 +458,7 @@ class Config:
         self.conversation_search = ConversationSearchConfig()
         self.recall = RecallConfig()
         self.scheduler = SchedulerConfig()
+        self.self_model = SelfModelConfig()
 
         self._load_from_file()
         self._load_env_overrides()  # Optional environment variable overrides
@@ -516,6 +544,8 @@ class Config:
                 self._update_dataclass(self.recall, data['recall'])
             if 'scheduler' in data:
                 self._update_dataclass(self.scheduler, data['scheduler'])
+            if 'self_model' in data:
+                self._update_dataclass(self.self_model, data['self_model'])
 
             print("✅ Configuration loaded successfully")
 
@@ -717,6 +747,14 @@ class Config:
         lines.append(f'timers_file = {v(sc.timers_file)}')
         lines.append(f'max_timers = {v(sc.max_timers)}')
 
+        sm = self.self_model
+        lines.append("\n[self_model]")
+        for name in ('enabled', 'file_path', 'max_memories', 'min_score', 'mood_half_life_days',
+                     'trait_min_days', 'asserted_weight', 'impact_boost', 'judge', 'drift_threshold',
+                     'drift_days', 'self_tokens', 'facts_tokens', 'threads_tokens', 'gist_tokens',
+                     'thread_days'):
+            lines.append(f'{name} = {v(getattr(sm, name))}')
+
         return "\n".join(lines) + "\n"
 
     def _update_dataclass(self, obj: Any, data: Dict[str, Any]):
@@ -826,6 +864,7 @@ class Config:
             "conversation_search": asdict(self.conversation_search),
             "recall": asdict(self.recall),
             "scheduler": asdict(self.scheduler),
+            "self_model": asdict(self.self_model),
         }
 
     def print_current_config(self):

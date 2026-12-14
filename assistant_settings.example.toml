@@ -267,3 +267,28 @@ activation_decay = 0.5
 [scheduler]
 timers_file = "scheduled_wakes.json"   # Pending self-wakes survive restarts; "" keeps them in memory only
 max_timers = 20
+
+
+[self_model]
+# Kazka's own sense of who she's become (needs [memory] backend = "sqlite").
+# Each sleep rebuilds it from the memories that shaped her most, checks it
+# against the character prompt and pinned lines, and adds it after the
+# character prompt. The live version is in file_path, where lines can be
+# pinned by hand. See also: python -m utils.self_model --help
+enabled = false
+file_path = "self_model.md"
+max_memories = 40              # Most memories one rebuild is shown
+min_score = 0.1                # Memories with impact x strength below this are left out
+mood_half_life_days = 2.0      # Moods fade in days...
+trait_min_days = 2             # ...traits need evidence from this many different days
+asserted_weight = 0.5          # What the user says she's like counts this much against what she did
+impact_boost = 0.1             # Added to a memory's impact each time a recalled memory is used
+judge = true                   # Turn down new lines that go against the character prompt or a pin
+drift_threshold = 0.8          # A version less similar than this to last week's waits for your yes
+drift_days = 7                 # (needs the embedding model from [conversation_search])
+# What each session starts with, in rough tokens
+self_tokens = 400              # The self-model
+facts_tokens = 450             # Pinned facts, then the strongest facts about the user
+threads_tokens = 150           # Open threads...
+thread_days = 7                # ...due within this many days, or this recently overdue
+gist_tokens = 200              # The last session's scenes

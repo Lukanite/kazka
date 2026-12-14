@@ -312,9 +312,14 @@ class TestSafety(SqliteTestCase):
         with patch.object(SqliteMemoryManager, '_record_changes', side_effect=RuntimeError("boom")):
             self.run_sleep(MARTA_EPISODES, ops({"op": "add", "content": "The user has a sister.",
                                                 "category": "user_fact"}))
-        self.assertEqual(self.manager.store.counts(), before)
+        after = self.manager.store.counts()
+        # Only the sleep queue changed: the session waits for the next sleep
+        self.assertEqual((after.pop('sleep_queue'), before.pop('sleep_queue')), (1, 0))
+        self.assertEqual(after, before)
         self.assertEqual([m.content for m in self.manager.memories], ["The user hates cats."])
         self.assertEqual(self.manager.episodes, [])
+        (waiting,) = self.manager.store.pending_sessions()
+        self.assertEqual((waiting['log_file'], waiting['attempts']), (os.path.abspath(LOG_PATH), 1))
 
     def test_backup_export_before_sleep(self):
         self.seed(fact("The user hates cats.", "preference"))

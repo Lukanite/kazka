@@ -16,11 +16,12 @@ For each episode return:
 - importance: 1 to 5. 5 is something that will matter for months or years (a death, a new job, a name); 1 is passing chat.
 - personality_impact: 0 to 1, how much the scene says about who {assistant_name} is or changes how she feels: 0 for most scenes, higher when she showed or learned something about herself, or when something left her pleased, hurt or annoyed.
 - impact_kind: "mood" if the effect should fade in days (annoyed about one request), "trait" if it says something lasting about her (she keeps enjoying folklore), or null when personality_impact is 0.
+- impact_source: "observed" if it rests on what {assistant_name} herself did or said, "asserted" if it rests only on what the user said about her ("you're so grumpy"), or null when personality_impact is 0.
 
 Your response must be ONLY a valid JSON object. Do not include any additional text or explanation. If nothing is worth remembering, return {"episodes": []}.
 
 Example response format:
 {"episodes": [
-  {"exchanges": ["e1", "e5"], "title": "Marta's visit", "summary": "The user said their sister Marta is visiting from Lisbon on 2026-12-20, and they planned a day at the coast together.", "entities": [{"name": "Marta", "type": "person", "aliases": ["my sister"]}, {"name": "Lisbon", "type": "place", "aliases": []}], "valence": 0.6, "arousal": 0.4, "importance": 4, "personality_impact": 0, "impact_kind": null},
-  {"exchanges": ["e6", "e7"], "title": "Teasing about the cat", "summary": "The user asked {assistant_name} to watch the neighbour's cat; she refused, offended.", "entities": [{"name": "the neighbour's cat", "type": "pet", "aliases": ["the cat"]}], "valence": -0.4, "arousal": 0.5, "importance": 2, "personality_impact": 0.5, "impact_kind": "mood"}
+  {"exchanges": ["e1", "e5"], "title": "Marta's visit", "summary": "The user said their sister Marta is visiting from Lisbon on 2026-12-20, and they planned a day at the coast together.", "entities": [{"name": "Marta", "type": "person", "aliases": ["my sister"]}, {"name": "Lisbon", "type": "place", "aliases": []}], "valence": 0.6, "arousal": 0.4, "importance": 4, "personality_impact": 0, "impact_kind": null, "impact_source": null},
+  {"exchanges": ["e6", "e7"], "title": "Teasing about the cat", "summary": "The user asked {assistant_name} to watch the neighbour's cat; she refused, offended.", "entities": [{"name": "the neighbour's cat", "type": "pet", "aliases": ["the cat"]}], "valence": -0.4, "arousal": 0.5, "importance": 2, "personality_impact": 0.5, "impact_kind": "mood", "impact_source": "observed"}
 ]}

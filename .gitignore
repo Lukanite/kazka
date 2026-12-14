@@ -22,6 +22,7 @@ kazka_memory.db-wal
 kazka_memory.db-shm
 kazka_memory_export.json
 scheduled_wakes.json
+self_model.md
 
 # Models (large binary files — auto-downloaded on first run)
 models/tokenizer.json

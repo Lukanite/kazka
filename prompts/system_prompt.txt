@@ -1,4 +1,4 @@
-{character_prompt}
+{character_prompt}{self_model}
 
 SETTING:
 - You are summoned when the user speaks to you, or when you make a tool call to instruct 'system' to resummon yourself automatically (see schedule_self_wake in tools below).

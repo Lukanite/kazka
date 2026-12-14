@@ -1203,6 +1203,8 @@ class MemoryManager:
             Enhanced system prompt with organized memory context
         """
 
+        # {self_model} is filled only by the SQLite store's self-model
+        system_prompt = system_prompt.replace("{self_model}", "")
         if not memories:
             return system_prompt.replace("{memory_bank}", "")
 
@@ -1281,6 +1283,10 @@ class MemoryManager:
         if "{memory_bank}" in system_prompt:
             return system_prompt.replace("{memory_bank}", memory_context)
         return system_prompt + memory_context
+
+    def pending_sleep_sessions(self) -> int:
+        """Saved sessions waiting to be consolidated; only the SQLite store keeps a queue."""
+        return 0
 
     def has_memories(self) -> bool:
         """Check if there are any stored memories."""

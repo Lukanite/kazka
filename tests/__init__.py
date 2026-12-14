@@ -7,8 +7,8 @@ behave the same on every machine:
 - Settings come from tests/test_settings.toml, not assistant_settings.toml,
   and Kazka's environment-variable overrides (LLM_API_URL and so on) are
   ignored.
-- The memory file, conversation logs, backups, search and recall indexes
-  live in a temporary directory that is removed when the run ends, and
+- The memory file and database, self_model.md, conversation logs, backups,
+  and the search and recall indexes live in a temporary directory that is removed when the run ends, and
   self-wake timers aren't saved to disk.
 - The working directory is the repo root, so relative paths such as
   prompts/ resolve wherever the tests are started from.
@@ -63,6 +63,7 @@ atexit.register(shutil.rmtree, SCRATCH_DIR, ignore_errors=True)
 
 config.memory.file_path = os.path.join(SCRATCH_DIR, "memories.json")
 config.memory.db_path = os.path.join(SCRATCH_DIR, "kazka_memory.db")
+config.self_model.file_path = os.path.join(SCRATCH_DIR, "self_model.md")
 config.memory.conversation_log_dir = os.path.join(SCRATCH_DIR, "log")
 config.memory.memory_backup_dir = os.path.join(SCRATCH_DIR, "log")
 config.conversation_search.index_dir = os.path.join(SCRATCH_DIR, "search_index")

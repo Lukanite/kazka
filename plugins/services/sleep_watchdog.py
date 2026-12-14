@@ -4,6 +4,10 @@ Sleep Watchdog Service Plugin.
 Monitors user activity and triggers periodic memory flush + conversation reset
 during configured quiet hours after sufficient inactivity. This prevents the
 conversation context from growing unboundedly during long-running sessions.
+
+With the SQLite memory store, sessions an earlier sleep didn't finish wait
+in a sleep queue; while any do, the minimum number of exchanges is waived,
+so the next quiet night catches up on them.
 """
 
 import time
@@ -127,8 +131,9 @@ class SleepWatchdogPlugin(ServicePlugin):
 
             self._timer = None
 
-            # Check minimum exchanges threshold
-            if self._exchange_count < self.min_exchanges:
+            # Check minimum exchanges threshold. Sessions an earlier sleep
+            # didn't finish (the sleep queue) are reason enough to sleep.
+            if self._exchange_count < self.min_exchanges and not self._pending_sessions():
                 return
 
             # Check actual inactivity — the user may have interacted since
@@ -165,6 +170,14 @@ class SleepWatchdogPlugin(ServicePlugin):
                     )
                     self._timer.daemon = True
                     self._timer.start()
+
+    def _pending_sessions(self) -> int:
+        """Saved sessions still waiting to be consolidated (SQLite store only)."""
+        manager = getattr(self.engine, 'memory_manager', None)
+        try:
+            return int(manager.pending_sleep_sessions()) if manager is not None else 0
+        except Exception:
+            return 0
 
     def _in_sleeping_window(self) -> bool:
         """Check if current time is within the configured sleeping hours."""

@@ -15,6 +15,10 @@ and more:
 - evidence: which episode and exchange a fact came from
 - vector: embeddings, stored with the model that made them
 - recall_log: what per-turn recall surfaced and whether it was used
+- self_version: every version of Kazka's self-model (phase 3), with what
+  changed and why; self_model.md beside the database is the live one
+- sleep_queue: the sessions waiting to be consolidated, so a sleep that
+  fails or is interrupted is picked up by the next one
 
 The raw conversation logs stay the ground truth. utils/export_memory.py
 writes the whole store back out as readable JSON, and the old memory file
@@ -42,7 +46,7 @@ import numpy as np
 
 from core.memory_manager import Memory
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS fact (
@@ -82,6 +86,7 @@ CREATE TABLE IF NOT EXISTS episode (
   salience           REAL DEFAULT 0.5,
   personality_impact REAL DEFAULT 0,
   impact_kind        TEXT,
+  impact_source      TEXT,                 -- observed (how she behaved) | asserted (the user said so)
   recall_count       INTEGER DEFAULT 0,
   last_recalled      TEXT,
   stability          REAL,
@@ -124,7 +129,36 @@ CREATE TABLE IF NOT EXISTS recall_log (
 );
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+
+CREATE TABLE IF NOT EXISTS self_version (
+  version    INTEGER PRIMARY KEY,
+  created_at TEXT,
+  body       TEXT,                         -- self_model.md as written for this version
+  items      TEXT,                         -- JSON: each line with its section, status and evidence
+  diff       TEXT,                         -- JSON: what changed from the live version, and what was turned down
+  status     TEXT,                         -- live | past | proposed | rejected | rolled_back
+  live_from  TEXT,
+  live_to    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sleep_queue (
+  log_file  TEXT PRIMARY KEY,              -- path of the session's conversation log
+  queued_at TEXT,
+  state     TEXT DEFAULT 'pending',        -- pending | done | failed
+  attempts  INTEGER DEFAULT 0,
+  last_error TEXT,
+  done_at   TEXT
+);
 """
+
+# Columns added after schema 1, for databases written by an older Kazka
+_ADDED_COLUMNS = (('episode', 'impact_source', 'TEXT'),)
+
+# Self-model version states
+LIVE, PAST, PROPOSED, REJECTED, ROLLED_BACK = 'live', 'past', 'proposed', 'rejected', 'rolled_back'
+
+# A session that failed this many sleeps in a row is left alone
+MAX_SLEEP_ATTEMPTS = 3
 
 ENTITY_TYPES = ('person', 'place', 'project', 'pet', 'org', 'topic', 'thing')
 
@@ -164,6 +198,7 @@ class Episode:
     salience: float = 0.5
     personality_impact: float = 0.0
     impact_kind: Optional[str] = None
+    impact_source: Optional[str] = None   # observed | asserted
     recall_count: int = 0
     last_recalled: Optional[str] = None
     stability: Optional[float] = None
@@ -307,11 +342,15 @@ class MemoryStore:
             self.conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.DatabaseError:
             pass  # e.g. a file system without shared memory; the default journal still works
-        self.conn.executescript(SCHEMA)
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise RuntimeError(f"{path} was written by a newer Kazka (schema {version})")
+        self.conn.executescript(SCHEMA)
         if version < SCHEMA_VERSION:
+            for table, column, kind in _ADDED_COLUMNS:
+                known = {r['name'] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+                if column not in known:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self):
@@ -370,7 +409,8 @@ class MemoryStore:
 
     def counts(self) -> Dict[str, int]:
         result = {}
-        for table in ('fact', 'episode', 'entity', 'alias', 'edge', 'evidence', 'vector', 'recall_log'):
+        for table in ('fact', 'episode', 'entity', 'alias', 'edge', 'evidence', 'vector', 'recall_log',
+                      'self_version', 'sleep_queue'):
             result[table] = self._query(f"SELECT COUNT(*) AS n FROM {table}")[0]['n']
         for state in ('active', 'faded', 'archived'):
             result[f'fact_{state}'] = self._query(
@@ -574,13 +614,102 @@ class MemoryStore:
                                   list(rows))
 
     # ------------------------------------------------------------------
+    # Self-model versions
+    # ------------------------------------------------------------------
+
+    def add_self_version(self, body: str, items: List[Dict], diff: Dict, status: str,
+                         created_at: Optional[str] = None) -> int:
+        """Store a self-model version (not yet live, whatever its status says; see make_live)."""
+        created_at = created_at or datetime.now().isoformat()
+        cursor = self._execute(
+            "INSERT INTO self_version (created_at, body, items, diff, status) VALUES (?, ?, ?, ?, ?)",
+            (created_at, body, json.dumps(items, ensure_ascii=False), json.dumps(diff, ensure_ascii=False),
+             PROPOSED if status == LIVE else status))
+        return cursor.lastrowid
+
+    def self_versions(self) -> List[Dict[str, Any]]:
+        """Every self-model version, oldest first, as dicts (items and diff still JSON text)."""
+        return [dict(r) for r in self._query("SELECT * FROM self_version ORDER BY version")]
+
+    def self_version(self, version: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """One version as a dict, or the live one when version is None."""
+        if version is None:
+            rows = self._query("SELECT * FROM self_version WHERE status = ? ORDER BY version DESC LIMIT 1",
+                               (LIVE,))
+        else:
+            rows = self._query("SELECT * FROM self_version WHERE version = ?", (version,))
+        return dict(rows[0]) if rows else None
+
+    def live_self_version_at(self, when: str) -> Optional[Dict[str, Any]]:
+        """The version that was live at this time, if any was."""
+        rows = self._query(
+            "SELECT * FROM self_version WHERE live_from IS NOT NULL AND live_from <= ? "
+            "AND (live_to IS NULL OR live_to > ?) ORDER BY version DESC LIMIT 1", (when, when))
+        return dict(rows[0]) if rows else None
+
+    def make_live(self, version: int, at: Optional[str] = None, previous_status: str = PAST):
+        """Make one version live; the one live before it gets previous_status."""
+        at = at or datetime.now().isoformat()
+        with self.transaction():
+            self.conn.execute("UPDATE self_version SET status = ?, live_to = ? WHERE status = ? AND version != ?",
+                              (previous_status, at, LIVE, version))
+            self.conn.execute("UPDATE self_version SET status = ?, live_from = ?, live_to = NULL "
+                              "WHERE version = ?", (LIVE, at, version))
+
+    def set_self_version_status(self, version: int, status: str):
+        """Mark a version that isn't live (proposed, rejected); use make_live to make one live."""
+        if status == LIVE:
+            raise ValueError("use make_live")
+        self._execute("UPDATE self_version SET status = ? WHERE version = ? AND status != ?",
+                      (status, version, LIVE))
+
+    # ------------------------------------------------------------------
+    # Sleep queue
+    # ------------------------------------------------------------------
+
+    def queue_session(self, log_file: str, at: Optional[str] = None):
+        """Note a saved session as waiting to be consolidated (once)."""
+        self._execute("INSERT OR IGNORE INTO sleep_queue (log_file, queued_at, state) VALUES (?, ?, 'pending')",
+                      (log_file, at or datetime.now().isoformat()))
+
+    def pending_sessions(self) -> List[Dict[str, Any]]:
+        """Sessions still waiting, oldest first."""
+        return [dict(r) for r in self._query(
+            "SELECT * FROM sleep_queue WHERE state = 'pending' ORDER BY queued_at, log_file")]
+
+    def finish_session(self, log_file: str, ok: bool, error: Optional[str] = None,
+                       at: Optional[str] = None, give_up: bool = False) -> str:
+        """
+        Record how consolidating a session went. A failure leaves it pending
+        for the next sleep until it has failed MAX_SLEEP_ATTEMPTS times (or
+        at once with give_up, when it can never work, such as a missing log).
+
+        Returns:
+            The session's state now: done, pending or failed
+        """
+        at = at or datetime.now().isoformat()
+        with self.transaction():
+            self.conn.execute("INSERT OR IGNORE INTO sleep_queue (log_file, queued_at, state) "
+                              "VALUES (?, ?, 'pending')", (log_file, at))
+            if ok:
+                self.conn.execute("UPDATE sleep_queue SET state = 'done', done_at = ?, attempts = attempts + 1, "
+                                  "last_error = NULL WHERE log_file = ?", (at, log_file))
+                return 'done'
+            self.conn.execute("UPDATE sleep_queue SET attempts = attempts + 1, last_error = ?, "
+                              "state = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END "
+                              "WHERE log_file = ?", (error, 1 if give_up else MAX_SLEEP_ATTEMPTS, log_file))
+            return self.conn.execute("SELECT state FROM sleep_queue WHERE log_file = ?",
+                                     (log_file,)).fetchone()['state']
+
+    # ------------------------------------------------------------------
     # Clearing
     # ------------------------------------------------------------------
 
     def clear(self):
-        """Remove every memory, episode, entity and link (vectors too)."""
+        """Remove every memory, episode, entity and link (vectors, self-model and sleep queue too)."""
         with self.transaction():
-            for table in ('fact', 'episode', 'evidence', 'entity', 'alias', 'edge', 'vector', 'recall_log'):
+            for table in ('fact', 'episode', 'evidence', 'entity', 'alias', 'edge', 'vector', 'recall_log',
+                          'self_version', 'sleep_queue'):
                 self.conn.execute(f"DELETE FROM {table}")
 
     # ------------------------------------------------------------------
@@ -685,6 +814,11 @@ class MemoryStore:
             'recall_log': [dict(r) for r in self._query(
                 "SELECT turn_at, item_id, score, used FROM recall_log ORDER BY turn_at")],
             'meta': {r['key']: r['value'] for r in self._query("SELECT key, value FROM meta")},
+            'self_versions': [{**{k: v for k, v in row.items() if k not in ('items', 'diff')},
+                               'items': json.loads(row['items'] or '[]'),
+                               'diff': json.loads(row['diff'] or '{}')}
+                              for row in self.self_versions()],
+            'sleep_queue': [dict(r) for r in self._query("SELECT * FROM sleep_queue ORDER BY queued_at")],
         }
 
     def write_export(self, path: str) -> str:

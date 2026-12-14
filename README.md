@@ -157,6 +157,40 @@ Fading settings in `[memory]`:
 
 The `[recall]` weights `entity_weight`, `time_weight`, `activation_weight` and `salience_weight` set how much each of those adds to a memory's score; they only apply with the store.
 
+### Self-Model
+
+With the SQLite store on, Kazka can also keep her own sense of who she's become. It's off by default:
+
+```toml
+[self_model]
+enabled = true
+```
+
+Each sleep rebuilds it from the memories that shaped her most and writes the live version to `self_model.md`: who she is, how she feels right now, her traits and opinions, the two of you, and things she meant to follow up. It goes into the system prompt right after the character prompt, which stays the fixed anchor and is never edited.
+
+What keeps it from drifting:
+
+- **Evidence or nothing**: every line has to name the memories behind it. A line that names none is dropped
+- **Two clocks**: moods come from recent memories and fade in days (`mood_half_life_days`). A trait counts as stable only with evidence from at least `trait_min_days` different days; until then it's provisional, kept in the file but left out of the prompt
+- **What she did counts more than what she's told**: when the user says what she's like, that memory counts at `asserted_weight` of what she actually did
+- **A judge**: a second check turns down new lines that go against the character prompt or a pinned line. If the check gives no usable answer, the new version waits
+- **A drift alarm**: a version that is less than `drift_threshold` similar to last week's waits for your yes instead of going live. This needs the embedding model from `[conversation_search]`
+- **Pins and history**: mark a line `[pinned]` in `self_model.md`, or pin it from the command line, and every rebuild keeps it exactly. Other hand edits become a new version and last until the next sleep. Every version is kept, with what changed and why
+
+```bash
+python -m utils.self_model show              # The live version (or: show 4)
+python -m utils.self_model history           # Every version, with what changed
+python -m utils.self_model diff 3 4          # Compare two versions
+python -m utils.self_model pin "folklore"    # Pin the line that contains these words
+python -m utils.self_model accept 5          # Make a version that's waiting live
+python -m utils.self_model reject 5
+python -m utils.self_model rollback 3        # Go back to version 3, as a new version
+```
+
+Existing memories Kazka has about herself seed the first version. With the self-model on, each session also starts with a standing context instead of the memory bank's category lists: pinned facts and the strongest facts about the user (`facts_tokens`), open threads that are due soon (`threads_tokens`, `thread_days`), and the last session's scenes (`gist_tokens`).
+
+**Sleep catches up**: with the store on, a session whose sleep fails (the LLM is down, or gives no answer) stays queued. The next sleep consolidates it from its conversation log first, up to five at a time, and gives up on a session after three failed tries. While sessions are waiting, the sleep watchdog doesn't wait for `min_exchanges`.
+
 ### Self-wake Timers
 
 Timers Kazka schedules for herself are saved to `scheduled_wakes.json` (`[scheduler] timers_file`) with their reasons, so they survive a restart. A timer that came due while Kazka was off fires shortly after startup, and Kazka is told when it was due.
@@ -221,6 +255,7 @@ A custom `Kazka.onnx` wake word model is included. You can train your own using 
 │   ├── memory_manager.py    # Persistent memory system
 │   ├── memory_store.py      # SQLite memory store
 │   ├── sqlite_memory.py     # Memory manager on the store: episodes, entities, fading
+│   ├── self_model.py        # Kazka's self-model: rebuild, guards, versions
 │   ├── time_cues.py         # "last week", "in March" as time windows
 │   ├── recall.py            # Per-turn memory recall
 │   ├── embedder.py          # Shared sentence embedder
