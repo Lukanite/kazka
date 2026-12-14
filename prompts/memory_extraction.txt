@@ -10,8 +10,8 @@ CONVERSATION (each exchange is numbered e1, e2, ...):
 {conversation_text}
 
 Return a list of operations. Each one is one of:
-- add: a new fact worth remembering. Fields: content, category, exchange.
-- update: an existing memory (an m code, or an r code that isn't a conversation summary) is about the right thing but is now wrong or incomplete (the user moved, changed jobs, gave more detail). Fields: id, content, exchange. The content is the whole corrected memory, not just the change.
+- add: a new fact worth remembering. Fields: content, category, exchange, importance.
+- update: an existing memory (an m code, or an r code that isn't a conversation summary) is about the right thing but is now wrong or incomplete (the user moved, changed jobs, gave more detail). Fields: id, content, exchange, importance. The content is the whole corrected memory, not just the change.
 - merge: two or more existing memories (m codes, or r codes as for update) say the same thing or belong together. Fields: ids, content, category.
 - retire: an existing memory (an m or r code, as for update) is no longer true and nothing replaces it (a finished project, a cancelled plan), or the user asked {assistant_name} to forget it. Fields: id, reason.
 
@@ -26,6 +26,7 @@ Rules:
 - Do not add something an existing memory already covers. If the conversation adds detail to it, update it instead.
 - Use each existing memory code in at most one operation.
 - "exchange" is the exchange the information came from, such as "e4".
+- "importance" is 1 to 5: 5 for what will matter for years (names, family, a new job), 3 for an ordinary preference or plan, 1 for a passing detail.
 - Write each memory as a self-contained sentence that will still make sense months from now. Use absolute dates when the conversation makes them clear.
 
 What is worth remembering:
@@ -38,8 +39,8 @@ Your response must be ONLY a valid JSON object. Do not include any additional te
 
 Example response format:
 {"operations": [
-  {"op": "add", "content": "The user's sister is named <name>.", "category": "user_fact", "exchange": "e3"},
-  {"op": "update", "id": "m4", "content": "The user works as a nurse at <hospital>.", "exchange": "e7"},
+  {"op": "add", "content": "The user's sister is named <name>.", "category": "user_fact", "exchange": "e3", "importance": 5},
+  {"op": "update", "id": "m4", "content": "The user works as a nurse at <hospital>.", "exchange": "e7", "importance": 4},
   {"op": "merge", "ids": ["m2", "m9"], "content": "The user prefers short answers in the morning.", "category": "preference"},
   {"op": "retire", "id": "m5", "reason": "The user finished the kitchen renovation."}
 ],

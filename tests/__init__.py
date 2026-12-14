@@ -62,6 +62,7 @@ SCRATCH_DIR = tempfile.mkdtemp(prefix="kazka-tests-")
 atexit.register(shutil.rmtree, SCRATCH_DIR, ignore_errors=True)
 
 config.memory.file_path = os.path.join(SCRATCH_DIR, "memories.json")
+config.memory.db_path = os.path.join(SCRATCH_DIR, "kazka_memory.db")
 config.memory.conversation_log_dir = os.path.join(SCRATCH_DIR, "log")
 config.memory.memory_backup_dir = os.path.join(SCRATCH_DIR, "log")
 config.conversation_search.index_dir = os.path.join(SCRATCH_DIR, "search_index")

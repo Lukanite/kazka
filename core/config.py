@@ -266,6 +266,25 @@ class MemoryConfig:
     # Tokens of thinking allowed on top of max_task_tokens when thinking is on
     thinking_budget: int = 8192
 
+    # Where memories live: "json" (file_path, the memory bank capped per
+    # category) or "sqlite" (db_path: episodes, entities, fading instead of
+    # caps). The first start on sqlite imports file_path.
+    backend: str = "json"
+    db_path: str = "kazka_memory.db"
+    # With sqlite: how many existing facts the sleep update is shown (the
+    # ones most related to the session), so it scales past a few hundred
+    reconcile_max_facts: int = 40
+    # With sqlite: fading. strength = salience * exp(-days since last used
+    # recall or since recorded / stability); below fade_threshold a memory
+    # is "faded": out of per-turn recall, still found by the recall tool.
+    # The design doc's starting point was 7 and 30 days; these defaults are
+    # gentler, so a memory nobody recalls stays in recall for months.
+    fade_threshold: float = 0.02
+    stability_days: float = 30.0            # A new memory's stability
+    important_stability_days: float = 180.0  # ... rated 4 or 5 of 5 for importance
+    stability_growth: float = 1.75        # Multiplies stability on each used recall
+    max_stability_days: float = 3650.0
+
     def get_prompt_file(self, prompt_name: str) -> str:
         """Get the full path to a prompt file."""
         return f"{self.prompts_dir}/{prompt_name}.txt"
@@ -302,8 +321,18 @@ class RecallConfig:
     # default: they're in context anyway, so the note would only repeat them.
     include_memory_bank: bool = False
     # Where memory vectors are kept; empty means memory_index.npz in
-    # [conversation_search] index_dir
+    # [conversation_search] index_dir. With [memory] backend = "sqlite"
+    # they're kept in the database instead.
     index_file: Optional[str] = None
+    # With [memory] backend = "sqlite" only: extra score for a memory about
+    # an entity the user just named (half for a related one), inside a time
+    # they named, about an entity from recent turns, and for salience
+    # (centred, so an ordinary memory gets nothing)
+    entity_weight: float = 0.20
+    time_weight: float = 0.10
+    activation_weight: float = 0.10
+    salience_weight: float = 0.10
+    activation_decay: float = 0.5   # Activation left after each turn
 
     def get_index_file(self, search_index_dir: str) -> str:
         return self.index_file or os.path.join(search_index_dir, "memory_index.npz")
@@ -622,6 +651,14 @@ class Config:
         lines.append(f'enable_thinking_mode = {v(m.enable_thinking_mode)}')
         lines.append(f'max_task_tokens = {v(m.max_task_tokens)}')
         lines.append(f'thinking_budget = {v(m.thinking_budget)}')
+        lines.append(f'backend = {v(m.backend)}')
+        lines.append(f'db_path = {v(m.db_path)}')
+        lines.append(f'reconcile_max_facts = {v(m.reconcile_max_facts)}')
+        lines.append(f'fade_threshold = {v(m.fade_threshold)}')
+        lines.append(f'stability_days = {v(m.stability_days)}')
+        lines.append(f'important_stability_days = {v(m.important_stability_days)}')
+        lines.append(f'stability_growth = {v(m.stability_growth)}')
+        lines.append(f'max_stability_days = {v(m.max_stability_days)}')
 
         lines.append("\n[web]")
         lines.append(f'enabled = {v(wb.enabled)}')
@@ -669,6 +706,11 @@ class Config:
         lines.append(f'min_words = {v(rc.min_words)}')
         lines.append(f'include_memory_bank = {v(rc.include_memory_bank)}')
         lines.append(f'index_file = {v(rc.index_file)}')
+        lines.append(f'entity_weight = {v(rc.entity_weight)}')
+        lines.append(f'time_weight = {v(rc.time_weight)}')
+        lines.append(f'activation_weight = {v(rc.activation_weight)}')
+        lines.append(f'salience_weight = {v(rc.salience_weight)}')
+        lines.append(f'activation_decay = {v(rc.activation_decay)}')
 
         sc = self.scheduler
         lines.append("\n[scheduler]")

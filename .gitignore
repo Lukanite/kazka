@@ -17,6 +17,10 @@ venv/
 log/
 search_index/
 assistant_memories.json
+kazka_memory.db
+kazka_memory.db-wal
+kazka_memory.db-shm
+kazka_memory_export.json
 scheduled_wakes.json
 
 # Models (large binary files — auto-downloaded on first run)

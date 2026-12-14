@@ -7,6 +7,8 @@ defer heavy imports — see existing entries for the pattern.
 Resources expected to be seeded by the engine before discovery:
 - "scheduler"          : SchedulerPlugin instance (for self-wake tools)
 - "conversation_index" : ConversationIndexPlugin instance (search tools)
+- "memory_store"       : MemoryToolResource, seeded by the engine itself when
+                         [memory] backend = "sqlite" (recall tool)
 
 Tools whose required resources aren't seeded skip silently (see loader).
 """
@@ -112,6 +114,15 @@ def _make_list_conversations_in_time(engine, cfg, resources):
 
 
 # ---------------------------------------------------------------------------
+# Memory recall (requires [memory] backend = "sqlite"; the engine seeds it)
+# ---------------------------------------------------------------------------
+
+def _make_recall_memories(engine, cfg, resources):
+    from tools.memory_recall import RecallMemoriesTool
+    return ToolBuild(RecallMemoriesTool(resources["memory_store"]))
+
+
+# ---------------------------------------------------------------------------
 # Manifest
 # ---------------------------------------------------------------------------
 
@@ -142,3 +153,7 @@ register_tool("read_conversation_context", _make_read_conversation_context,
 register_tool("list_conversations_in_time",
               _make_list_conversations_in_time,
               description="List conversations within a time range")
+
+register_tool("recall_memories", _make_recall_memories,
+              requires_resource=["memory_store"],
+              description="Search long-term memory: facts and past episodes")

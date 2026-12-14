@@ -13,6 +13,18 @@ Scoring in this phase is similarity plus recency:
     score = similarity_weight * cos(query, memory)
           + recency_weight * exp(-age_days / recency_days)
 
+With the SQLite store ([memory] backend = "sqlite", phase 2) the
+candidates are live facts and episodes, and a RecallGraph adds four terms:
+
+    + entity_weight     * entity      1 if the memory is about an entity the
+                                      user just named (alias lookup), 0.5 if
+                                      one co-occurring with it
+    + time_weight       * time        1 if the memory falls inside a time the
+                                      user named ("last week", "in March")
+    + activation_weight * activation  how recently its entities came up in
+                                      this session; halves each turn
+    + salience_weight   * (salience - 0.5)
+
 Memories already in the system prompt's memory bank, and memories already
 recalled earlier in the session, are left out. No LLM call is made: the
 only work is one local embedding and a matrix-vector product.
@@ -34,6 +46,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set
 import numpy as np
 
 from core.memory_manager import Memory, relative_time
+from core.time_cues import in_window, parse_time_window
 
 RECALL_TAG = "[RECALL]"
 RECALL_HEADER = (f"{RECALL_TAG} Memories that may bear on this "
@@ -176,12 +189,64 @@ class MemoryVectorIndex:
         return len(to_embed)
 
 
+class StoreVectorIndex(MemoryVectorIndex):
+    """
+    The same index kept in the SQLite store's vector table instead of an
+    .npz file ([memory] backend = "sqlite").
+    """
+
+    def __init__(self, store, model_name: str):
+        super().__init__(None, model_name)
+        self.store = store
+        self._episode_ids: Set[str] = set()
+
+    def load(self) -> bool:
+        stored = self.store.load_vectors(self.model_name)
+        if not stored:
+            return False
+        self.ids = list(stored)
+        self.hashes = [stored[i][0] for i in self.ids]
+        self.vectors = np.vstack([stored[i][1] for i in self.ids]).astype(np.float32)
+        return True
+
+    def save(self):
+        self.store.save_vectors(
+            self.model_name,
+            [(item_id, 'episode' if item_id in self._episode_ids else 'fact', digest, vector)
+             for item_id, digest, vector in zip(self.ids, self.hashes, self.vectors)],
+            keep=self.ids)
+
+    def sync(self, memories: Iterable[Memory], embed) -> int:
+        memories = list(memories)
+        self._episode_ids = {m.id for m in memories if m.category in EPISODE_CATEGORIES}
+        return super().sync(memories, embed)
+
+
+@dataclass
+class RecallGraph:
+    """
+    What the SQLite store adds to recall: entity aliases and links, and
+    each memory's salience and time span. Built by the memory manager at
+    each refresh.
+    """
+    aliases: Dict[str, Set[str]]           # normalised alias -> entity ids
+    item_entities: Dict[str, Set[str]]     # memory id -> entity ids
+    neighbours: Dict[str, Set[str]]        # entity id -> co-occurring entity ids
+    salience: Dict[str, float]             # memory id -> salience
+    spans: Dict[str, tuple]                # memory id -> (start, end) ISO timestamps
+
+    def match(self, text: str) -> Set[str]:
+        from core.memory_store import match_aliases
+        return set(match_aliases(text, self.aliases))
+
+
 @dataclass
 class _Snapshot:
     """What recall reads, swapped in whole so a turn never sees half a refresh."""
     memories: List[Memory]
     vectors: np.ndarray
     bank_ids: Set[str]
+    graph: Optional[RecallGraph] = None
 
 
 class RecallService:
@@ -192,29 +257,36 @@ class RecallService:
     recall() (each user turn, on the turn worker) scores and packs them.
     """
 
-    def __init__(self, embedder, index_path: Optional[str] = None, settings=None):
+    def __init__(self, embedder, index_path: Optional[str] = None, settings=None,
+                 index: Optional[MemoryVectorIndex] = None):
         if settings is None:
             from core.config import config
             settings = config.recall
         self.settings = settings
         self.embedder = embedder
-        self.index = MemoryVectorIndex(index_path, getattr(embedder, 'model_name', 'unknown'))
+        self.index = index or MemoryVectorIndex(index_path, getattr(embedder, 'model_name', 'unknown'))
         self._snapshot = _Snapshot([], np.zeros((0, 384), dtype=np.float32), set())
         self._lock = threading.Lock()
         self._index_loaded = False
         self.last_latency_ms: Optional[float] = None
+        # Entity activation in this session (graph only): entity id -> 0..1
+        self._activation: Dict[str, float] = {}
+        self._last_named: Set[str] = set()
 
     # ------------------------------------------------------------------
     # Index
     # ------------------------------------------------------------------
 
-    def refresh(self, memories: Sequence[Memory], bank_ids: Iterable[str] = ()):
+    def refresh(self, memories: Sequence[Memory], bank_ids: Iterable[str] = (),
+                graph: Optional[RecallGraph] = None):
         """
         Embed the recallable memories and make them the set recall reads.
+        A refresh starts a new session, so activation starts over.
 
         Args:
             memories: Recallable memories (MemoryManager.recallable_memories())
             bank_ids: Ids of the memories already in the system prompt's memory bank
+            graph: Entities, salience and time spans, with the SQLite store
         """
         with self._lock:
             if not self._index_loaded:
@@ -225,7 +297,8 @@ class RecallService:
             if embedded:
                 self.index.save()
                 print(f"🔍 Embedded {embedded} memories for recall ({len(memories)} recallable)")
-            self._snapshot = _Snapshot(memories, self.index.vectors, set(bank_ids))
+            self._snapshot = _Snapshot(memories, self.index.vectors, set(bank_ids), graph)
+            self._activation = {}
 
     @property
     def size(self) -> int:
@@ -257,15 +330,62 @@ class RecallService:
         if not s.include_memory_bank:
             excluded |= snapshot.bank_ids
 
+        graph = snapshot.graph
+        if graph is not None:
+            named = graph.match(text)
+            nearby = set().union(*(graph.neighbours.get(e, ()) for e in named)) - named if named else set()
+            window = parse_time_window(text, now) if s.time_weight else None
+            self._last_named = named
         scored = []
         for memory, sim in zip(snapshot.memories, similarities):
             if memory.id in excluded:
                 continue
-            scored.append((s.similarity_weight * float(sim)
-                           + s.recency_weight * self._recency(memory, now),
-                           float(sim), memory))
+            score = (s.similarity_weight * float(sim)
+                     + s.recency_weight * self._recency(memory, now))
+            if graph is not None:
+                score += self._graph_terms(memory, graph, named, nearby, window)
+            scored.append((score, float(sim), memory))
         scored.sort(key=lambda item: item[0], reverse=True)
         return scored
+
+    def _graph_terms(self, memory: Memory, graph: RecallGraph, named: Set[str],
+                     nearby: Set[str], window) -> float:
+        """The entity, time, activation and salience terms for one memory."""
+        s = self.settings
+        entities = graph.item_entities.get(memory.id, ())
+        extra = 0.0
+        if entities:
+            if named and not named.isdisjoint(entities):
+                extra += s.entity_weight
+            elif nearby and not nearby.isdisjoint(entities):
+                extra += s.entity_weight * 0.5
+            if self._activation:
+                extra += s.activation_weight * max((self._activation.get(e, 0.0) for e in entities),
+                                                   default=0.0)
+        if window is not None:
+            start, end = graph.spans.get(memory.id, (memory.timestamp, memory.timestamp))
+            if in_window(start, window) or in_window(end, window):
+                extra += s.time_weight
+        extra += s.salience_weight * (graph.salience.get(memory.id, 0.5) - 0.5)
+        return extra
+
+    def _update_activation(self, chosen: Sequence[Memory]):
+        """
+        Halve every entity's activation, then set the ones just named or
+        just recalled to 1, so the next turn's follow-up ("what did she say
+        about it?") still finds them.
+        """
+        graph = self._snapshot.graph
+        if graph is None:
+            return
+        decay = self.settings.activation_decay
+        activation = {e: a * decay for e, a in self._activation.items() if a * decay >= 0.05}
+        fresh = set(getattr(self, '_last_named', ()))
+        for memory in chosen:
+            fresh |= set(graph.item_entities.get(memory.id, ()))
+        for entity_id in fresh:
+            activation[entity_id] = 1.0
+        self._activation = activation
 
     def recall(self, text: str, shown_ids: Iterable[str] = (),
                now: Optional[datetime] = None) -> List[Dict]:
@@ -278,6 +398,9 @@ class RecallService:
             now: The current time (for recency and "3 weeks ago" wording)
         """
         if not self.should_recall(text):
+            if self._snapshot.graph is not None:
+                self._last_named = set()
+                self._update_activation(())
             return []
         started = time.perf_counter()
         try:
@@ -292,6 +415,7 @@ class RecallService:
 
         budget = s.max_tokens * CHARS_PER_TOKEN - len(RECALL_HEADER)
         items = []
+        picked: List[Memory] = []
         for score, memory in chosen:
             if len(items) >= s.max_items:
                 break
@@ -300,6 +424,8 @@ class RecallService:
                 continue
             budget -= len(line) + 3
             items.append({"id": memory.id, "line": line, "score": round(score, 3)})
+            picked.append(memory)
+        self._update_activation(picked)
         return items
 
     def _recency(self, memory: Memory, now: datetime) -> float:

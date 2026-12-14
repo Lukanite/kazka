@@ -85,6 +85,15 @@ class Memory:
     source: Optional[str] = None  # "<log file>:<line>" of the source exchange, or "<log file>" for summaries
     last_recalled: Optional[str] = None  # When a per-turn recall of this memory was last used
 
+    # Used by the SQLite store ([memory] backend = "sqlite"); the JSON file
+    # leaves them out while they hold their defaults.
+    valid_from: Optional[str] = None  # When it became true in the world, when known
+    valid_to: Optional[str] = None    # When it stopped being true (set when updated)
+    salience: float = 0.5             # 0..1, how much it matters; scales its strength
+    stability: Optional[float] = None  # Days; how slowly it fades. None = the default
+    pinned: bool = False              # Never fades
+    state: str = 'active'             # active | faded (archived ones carry archived_at)
+
     # Set only on archived memories
     archived_at: Optional[str] = None
     archived_reason: Optional[str] = None
@@ -99,6 +108,36 @@ class Memory:
         """Build a Memory from saved data, ignoring fields this version doesn't know."""
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in known})
+
+    def to_json(self) -> Dict[str, Any]:
+        """The memory as saved in the JSON file, without store-only fields left at their defaults."""
+        data = asdict(self)
+        for name, default in STORE_FIELD_DEFAULTS.items():
+            if data.get(name) == default:
+                del data[name]
+        return data
+
+
+# Store-only fields and their defaults; to_json() leaves them out when unset
+STORE_FIELD_DEFAULTS = {
+    'valid_from': None, 'valid_to': None, 'salience': 0.5, 'stability': None,
+    'pinned': False, 'state': 'active',
+}
+
+
+def create_memory_manager(settings=None) -> 'MemoryManager':
+    """
+    The memory manager for [memory] backend: the JSON file ("json", the
+    default) or the SQLite store ("sqlite", core/sqlite_memory.py).
+    """
+    settings = settings or config.memory
+    backend = (settings.backend or "json").lower()
+    if backend == "sqlite":
+        from core.sqlite_memory import SqliteMemoryManager
+        return SqliteMemoryManager(settings.db_path, import_from=settings.file_path)
+    if backend != "json":
+        print(f"⚠️ Unknown [memory] backend {settings.backend!r}; using the JSON file")
+    return MemoryManager(settings.file_path)
 
 
 class MemoryManager:
@@ -261,6 +300,10 @@ class MemoryManager:
                 recalled = [item.get("id") for item in (msg.recall or ()) if item.get("id")]
                 if recalled:
                     current["recalled"] = recalled
+                    scores = {item["id"]: item["score"] for item in msg.recall
+                              if item.get("id") and isinstance(item.get("score"), (int, float))}
+                    if scores:
+                        current["recall_scores"] = scores
                 assistant_parts = []
                 continue
 
@@ -358,6 +401,10 @@ class MemoryManager:
         from core.recall import is_recallable
         return list(self.memories) + [m for m in self.archived if is_recallable(m, archived=True)]
 
+    def _facts_for_reconcile(self, conversation_log: List[Dict]) -> List[Memory]:
+        """The fact memories shown to the extractor: all of them, here."""
+        return [m for m in self.memories if m.category in FACT_CATEGORIES]
+
     def _extract_from_conversation_log(self, conversation_log: List[Dict]) \
             -> Tuple[List[Dict], Dict[str, Memory], List[Dict], Dict[str, Memory]]:
         """
@@ -383,7 +430,7 @@ class MemoryManager:
         if not conversation_log:
             return [], {}, [], {}
 
-        facts = [m for m in self.memories if m.category in FACT_CATEGORIES]
+        facts = self._facts_for_reconcile(conversation_log)
         code_to_memory = {f"m{i}": m for i, m in enumerate(facts, start=1)}
 
         existing_memories_text = "\n".join(
@@ -472,9 +519,13 @@ class MemoryManager:
         contradicted one is reported, since either the memory or the reply
         was wrong; the extractor can update or retire it in the same answer.
         Unknown codes and verdicts are skipped.
+
+        Returns:
+            (memory, use) for each verdict applied
         """
         now = datetime.now().isoformat()
         seen = set()
+        applied: List[Tuple[Memory, str]] = []
         for verdict in recall_use:
             if not isinstance(verdict, dict):
                 continue
@@ -488,6 +539,7 @@ class MemoryManager:
                 continue
             seen.add(code)
             memory = recall_codes[code]
+            applied.append((memory, use))
             if use == 'used':
                 memory.access_count += 1
                 memory.last_recalled = next(
@@ -496,6 +548,7 @@ class MemoryManager:
                 print(f"🔁 Recalled memory used: {memory.content}")
             elif use == 'contradicted':
                 print(f"⚠️ Recalled memory contradicted by the reply: {memory.content}")
+        return applied
 
     @staticmethod
     def _exchange_index(reference: Any, count: int) -> Optional[int]:
@@ -536,11 +589,28 @@ class MemoryManager:
             code_to_memory: Short codes shown to the LLM, mapped to their memories
             conversation_log: The exchanges the operations cite as e1, e2, ...
             log_name: File name of the saved conversation log, used for sources
+
+        Returns:
+            One dict per applied operation: op, memory (the new memory, or
+            None for retire), targets (the memories it replaced or retired)
+            and exchange (the 0-based index of the cited exchange, or None)
         """
         now = datetime.now().isoformat()
         used_codes = set()
         added: List[Memory] = []
         archived_ids = set()
+        applied: List[Dict] = []
+
+        def record(kind: str, op: Dict, memory: Optional[Memory], targets: List[Memory]):
+            applied.append({'op': kind, 'memory': memory, 'targets': targets,
+                            'exchange': self._exchange_index(op.get('exchange'), len(conversation_log))})
+
+        def importance(op: Dict) -> Optional[float]:
+            """An optional 1-5 importance, as a 0.2-1.0 importance_score."""
+            value = op.get('importance')
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return round(min(5.0, max(1.0, float(value))) / 5.0, 2)
 
         def observed(op: Dict) -> Tuple[str, Optional[str]]:
             """Timestamp and source of the exchange an operation cites, if any."""
@@ -586,8 +656,10 @@ class MemoryManager:
                     continue
                 timestamp, source = observed(op)
                 memory = Memory(id="", content=content, category=category,
-                                timestamp=timestamp, source=source)
+                                timestamp=timestamp, source=source,
+                                importance_score=importance(op))
                 added.append(memory)
+                record(kind, op, memory, [])
                 print(f"🧠 New memory: {category} - {content}")
 
             elif kind == 'update':
@@ -605,11 +677,12 @@ class MemoryManager:
                 memory = Memory(id="", content=content,
                                 category=category if category in FACT_CATEGORIES else old.category,
                                 timestamp=timestamp, source=source,
-                                importance_score=old.importance_score,
+                                importance_score=importance(op) or old.importance_score,
                                 access_count=old.access_count,
                                 last_recalled=old.last_recalled)
                 added.append(memory)
                 archive(old, "updated", memory.id)
+                record(kind, op, memory, [old])
                 print(f"✏️  Updated memory: {old.content} → {content}")
 
             elif kind == 'merge':
@@ -634,6 +707,7 @@ class MemoryManager:
                 added.append(memory)
                 for old in targets:
                     archive(old, "merged", memory.id)
+                record(kind, op, memory, targets)
                 print(f"🔗 Merged {len(targets)} memories into: {content}")
 
             elif kind == 'retire':
@@ -644,6 +718,7 @@ class MemoryManager:
                 reason = op.get('reason')
                 reason = reason.strip() if isinstance(reason, str) and reason.strip() else "no longer true"
                 archive(targets[0], f"retired: {reason}")
+                record(kind, op, None, targets)
                 print(f"📦 Retired memory: {targets[0].content} ({reason})")
 
             else:
@@ -652,6 +727,7 @@ class MemoryManager:
         if archived_ids:
             self.memories = [m for m in self.memories if m.id not in archived_ids]
         self.memories.extend(added)
+        return applied
 
     def process_and_save(self, history: List[HistoryMessage], log_path: Optional[str] = None):
         """
@@ -1049,8 +1125,8 @@ class MemoryManager:
         """
         try:
             data = {
-                'memories': [asdict(memory) for memory in self.memories],
-                'archived': [asdict(memory) for memory in self.archived],
+                'memories': [memory.to_json() for memory in self.memories],
+                'archived': [memory.to_json() for memory in self.archived],
                 'last_updated': datetime.now().isoformat()
             }
 

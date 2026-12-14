@@ -1,0 +1,26 @@
+Turn this conversation into episodes for long-term memory. An episode is one scene: a stretch of exchanges about one thing. A short chat is usually one episode; a long one that moves between topics is several.
+
+PEOPLE, PLACES AND THINGS ALREADY KNOWN (name (type): other names used for them):
+{known_entities}
+
+CONVERSATION (each exchange is numbered e1, e2, ...):
+{conversation_text}
+
+For each episode return:
+- exchanges: the first and last exchange of the scene, such as ["e1", "e4"]. Episodes don't overlap and together cover every exchange worth remembering; small talk with nothing in it can be left out.
+- title: a few words naming the scene, such as "Planning the garden beds".
+- summary: 1 to 3 sentences in the third person about what happened, what was decided and how it felt. Call the user "the user" and the assistant "{assistant_name}". Use absolute dates when the conversation makes them clear, never "today" or "yesterday".
+- entities: the people, pets, places, projects, organisations and topics the scene is about. Each is {"name", "type", "aliases"}: type is one of person, pet, place, project, org, topic, thing; aliases are the other words used for it in this conversation ("my sister", "sis"). Use the name from the known list above when it's the same one. Leave out the user and {assistant_name} themselves.
+- valence: how it felt, from -1 (upsetting) through 0 (neutral) to 1 (happy).
+- arousal: how intense it was, from 0 (calm) to 1 (charged).
+- importance: 1 to 5. 5 is something that will matter for months or years (a death, a new job, a name); 1 is passing chat.
+- personality_impact: 0 to 1, how much the scene says about who {assistant_name} is or changes how she feels: 0 for most scenes, higher when she showed or learned something about herself, or when something left her pleased, hurt or annoyed.
+- impact_kind: "mood" if the effect should fade in days (annoyed about one request), "trait" if it says something lasting about her (she keeps enjoying folklore), or null when personality_impact is 0.
+
+Your response must be ONLY a valid JSON object. Do not include any additional text or explanation. If nothing is worth remembering, return {"episodes": []}.
+
+Example response format:
+{"episodes": [
+  {"exchanges": ["e1", "e5"], "title": "Marta's visit", "summary": "The user said their sister Marta is visiting from Lisbon on 2026-12-20, and they planned a day at the coast together.", "entities": [{"name": "Marta", "type": "person", "aliases": ["my sister"]}, {"name": "Lisbon", "type": "place", "aliases": []}], "valence": 0.6, "arousal": 0.4, "importance": 4, "personality_impact": 0, "impact_kind": null},
+  {"exchanges": ["e6", "e7"], "title": "Teasing about the cat", "summary": "The user asked {assistant_name} to watch the neighbour's cat; she refused, offended.", "entities": [{"name": "the neighbour's cat", "type": "pet", "aliases": ["the cat"]}], "valence": -0.4, "arousal": 0.5, "importance": 2, "personality_impact": 0.5, "impact_kind": "mood"}
+]}
